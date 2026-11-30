@@ -77,7 +77,7 @@ def stream_timeseries_chunks() -> BFastStreamingResponse:
 
     def generate_chunks() -> Generator[bytes, None, None]:
         encoder = b_fast.BFast()
-        for chunk_idx in range(5):
+        for _ in range(5):
             chunk_df = generate_timeseries_df(10_000)
             encoded_chunk = encoder.encode_packed(chunk_df, compress=True)
             yield encoded_chunk
@@ -95,7 +95,9 @@ if __name__ == "__main__":
         import uvicorn
 
         print("🚀 Starting B-FAST Arrow demo server on http://127.0.0.1:8000...")
-        uvicorn.run("examples.arrow_table_demo:app", host="127.0.0.1", port=8000, reload=True)
+        uvicorn.run(
+            "examples.arrow_table_demo:app", host="127.0.0.1", port=8000, reload=True
+        )
     else:
         print("=" * 70)
         print("⚡ B-FAST Arrow C Data Interface Standalone Benchmark")

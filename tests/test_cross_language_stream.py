@@ -175,4 +175,3 @@ def test_cross_language_arrow_to_bfast_table(tmp_path):
     assert result["active"] == [1, 0, 1, 0, 1]
     assert result["echartsDimensions"] == ["price", "volume"]
     assert pytest.approx(result["maxPrice"]) == 50.5
-
