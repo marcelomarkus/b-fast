@@ -56,7 +56,7 @@ Open in **Immersive View (Fullscreen)**, choose your particle density, and watch
   <!-- WebGL 3D Canvas -->
   <div class="bfast-canvas-container">
     <canvas id="bfast-3d-canvas"></canvas>
-    <div id="bfast-status-badge" class="bfast-status-badge status-bfast">⚡ Official B-FAST (npm v1.12.0): 500,000 Particles</div>
+    <div id="bfast-status-badge" class="bfast-status-badge status-bfast">⚡ Official B-FAST: 500,000 Particles</div>
     <div class="bfast-canvas-overlay-hints">⚡ Drag to rotate • Scroll to zoom • Test continuous streaming in real time</div>
   </div>
 </div>
@@ -335,16 +335,16 @@ Open in **Immersive View (Fullscreen)**, choose your particle density, and watch
     setTimeout(handleResize, 50);
   };
 
-  // Official Web Worker consuming bfast-client@1.12.0 from npm via esm.sh CDN
+  // Official Web Worker consuming bfast-client from npm via esm.sh CDN
   var workerScript = `
     var bfast = null;
 
     async function initBFast() {
       try {
-        var mod = await import('https://esm.sh/bfast-client@1.12.0');
+        var mod = await import('https://esm.sh/bfast-client');
         if (mod && mod.BFastDecoder) {
           bfast = mod;
-          console.log('[B-FAST 3D Demo] Official bfast-client@1.12.0 active via esm.sh');
+          console.log('[B-FAST 3D Demo] Official bfast-client active via esm.sh');
         }
       } catch (err) {
         console.warn('[B-FAST 3D Demo] CDN unavailable, using direct pipeline:', err);
@@ -584,7 +584,7 @@ Open in **Immersive View (Fullscreen)**, choose your particle density, and watch
 
     var badge = document.getElementById('bfast-status-badge');
     if (badge) {
-      badge.innerText = '⚡ Official B-FAST (npm v1.12.0): ' + pointCount.toLocaleString() + ' Particles';
+      badge.innerText = '⚡ Official B-FAST: ' + pointCount.toLocaleString() + ' Particles';
     }
     resetStats();
     requestDecodeFrame(false);

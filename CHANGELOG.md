@@ -2,6 +2,18 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.13.0] - 2026-11-30
+
+### 🚀 Features & Enhancements
+- **Apache Arrow C Data Interface Zero-Copy Streaming (`src/arrow.rs`)**: Direct C-ABI streaming serialization from Polars, DuckDB, and PyArrow (`ArrowSchema`, `ArrowArray`, `ArrowArrayStream`) into B-FAST without intermediate Python dictionary allocations (`to_dicts()` bypass). Delivers **104.6x faster serialization** than `to_dicts()` and **122.6x faster** than `orjson`, processing up to **28.6M rows/s (~2.97 GB/s)**.
+- **Adaptive Buffer Coalescing & Multiplatform Vector Socket Transport**: Added contiguous buffer coalescing in `BFastStreamEncoder` to aggregate micro-frames into 64KB network blocks with zero heap allocations, eliminating ASGI loop overhead and TCP fragmentation. Includes native scatter-gather vectorization (`vmsplice`/`splice` on Linux, `write_vectored`/`WSASend` on Windows, `writev`/`sendmsg` on macOS).
+- **BFastTable Columnar Engine for Web & WebGL (`bfast-client/table`)**: Expanded TypeScript client with zero-GC columnar decoding directly into contiguous `TypedArrays` (`Float64Array`, `Float32Array`, `BigInt64Array`, `Int32Array`, `Uint32Array`, `Uint8Array`).
+- **Native WebGL / GPU Visualization Adapters**: Added out-of-the-box zero-copy export to Apache ECharts (`toECharts()`), Deck.gl (`toDeckGL()`), and Plotly.js (`toPlotly()`).
+- **Streaming Chunks Assembly**: Added `append()` and `BFastTable.concat()` for seamless incremental streaming ingestion without UI stutter.
+- **Null & Validity Bitmaps**: Direct validity bitmap support (`getValidityBitmap`) and bounds-checked null detection (`isNull`).
+- **End-to-End Integration Examples**: Added FastAPI + Polars streaming server and TypeScript consumer examples in `examples/`.
+- **Cross-Language Integration Tests**: Added full cross-language test (`test_cross_language_arrow_to_bfast_table`) verifying Python Arrow encoding directly decoded into TypeScript `BFastTable` with TypedArrays.
+
 ## [1.12.0] - 2026-11-26
 
 ### 🚀 Features & Enhancements

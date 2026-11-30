@@ -1,3 +1,6 @@
+import re
+from pathlib import Path
+
 import numpy as np
 import pytest
 from pydantic import BaseModel
@@ -108,7 +111,13 @@ def test_encoder_reuse():
 def test_version():
     """Test that b_fast exports a valid version string matching Cargo.toml."""
     assert isinstance(b_fast.__version__, str)
-    assert b_fast.__version__ == "1.12.0"
+    cargo_path = Path(__file__).resolve().parents[1] / "Cargo.toml"
+    if cargo_path.exists():
+        match = re.search(r'^version\s*=\s*"([^"]+)"', cargo_path.read_text(), re.M)
+        if match:
+            assert b_fast.__version__ == match.group(1)
+            return
+    assert b_fast.__version__ == "1.13.0"
 
 
 def test_pydantic_batch_homogeneous_encoding():
