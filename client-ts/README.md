@@ -19,7 +19,31 @@ npm install bfast-client
 
 ---
 
-## Quick Start: `bfastFetch`
+## 🚀 Recommended: Zero-Config Automatic Mode (`bfast-client/auto`) ⭐
+
+The easiest and non-invasive way to use B-FAST. Add a single import at the entrypoint of your application (`main.ts`, `index.tsx`, `App.vue`, etc.):
+
+```typescript
+// Add this single import once at your application root:
+import 'bfast-client/auto';
+
+// Existing code remains 100% unchanged!
+// Every standard fetch() automatically negotiates and decodes B-FAST:
+const response = await fetch('/api/users');
+const users = await response.json(); // Transparently accelerated and decoded!
+```
+
+> 💡 **Important:** When using `bfast-client/auto`, **you do not need to implement any manual decoding or rewrite your API calls**. Every endpoint in your project automatically benefits from B-FAST compression and binary speed.
+>
+> The manual helpers below (`bfastFetch`, `BFastDecoder`, `BFastTable`) are **strictly for advanced use cases where you explicitly want low-level manual control**.
+
+---
+
+## 🛠️ Manual Implementation Helpers (Advanced Control)
+
+Use these helpers only if you choose to implement manual handling instead of the automatic mode:
+
+### Quick Helper: `bfastFetch`
 
 The simplest and fastest way to consume or post B-FAST data:
 
@@ -80,6 +104,37 @@ const data = BFastDecoder.decode<User>(buffer);
 
 // Direct TypedArrays for numerical arrays (Float64Array, etc.)
 const fastNumeric = BFastDecoder.decode(buffer, { typedArrays: true });
+```
+
+---
+
+## 📊 Zero-GC Columnar Engine: `BFastTable` (`bfast-client/table`) ⚡
+
+For specialized, high-performance visualization pipelines (WebGL shaders, Deck.gl, Apache ECharts, Plotly, or WebGPU), decoding millions of rows into regular JavaScript object dictionaries (`Record<string, any>[]`) creates heavy garbage collection pressure.
+
+`BFastTable` lets you process columnar data directly as contiguous `TypedArrays` without heap object allocations:
+
+```typescript
+import { BFastTable } from 'bfast-client/table';
+
+// Manual decoding of DataFrame / columnar binary buffer
+const table = BFastTable.from(binaryBuffer);
+
+// Direct TypedArray views for WebGL / GPU shaders
+const timestamps = table.getBigInt64Array('timestamp');
+const prices = table.getFloat64Array('price');
+const volumes = table.getFloat32Array('volume'); // Float32 view ready for vertex attributes
+
+// Plug directly into visualization frameworks:
+const echarts = table.toECharts(['timestamp', 'price']);
+const deckgl = table.toDeckGL({
+    getPosition: { column: 'coords', size: 2, type: 'float32' },
+    getColor: { column: 'status', size: 1, type: 'uint8' },
+});
+
+// Append streaming chunks without UI stutter
+const nextTable = table.append(newChunkTable);
+table.free();
 ```
 
 ---

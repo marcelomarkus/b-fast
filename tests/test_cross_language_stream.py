@@ -99,3 +99,80 @@ def test_cross_language_ts_encode_python_decode(tmp_path):
     bf = BFast()
     decoded = bf.decode_packed(raw_bytes, decompress=True)
     assert decoded == items
+
+
+def test_cross_language_arrow_to_bfast_table(tmp_path):
+    """End-to-end cross-language test: Python encodes Polars DataFrame via Arrow C-ABI -> TypeScript BFastTable decodes into TypedArrays."""
+    if not shutil.which("node"):
+        pytest.skip("Node.js is not available")
+    if not CLIENT_TS_DIST.exists():
+        pytest.skip(f"TypeScript client not compiled ({CLIENT_TS_DIST} missing)")
+
+    pl = pytest.importorskip("polars")
+    from b_fast import BFast
+
+    df = pl.DataFrame(
+        {
+            "id": [1, 2, 3, 4, 5],
+            "price": [10.5, 20.25, 30.75, 40.0, 50.5],
+            "volume": [100.0, 200.0, 300.0, 400.0, 500.0],
+            "label": ["alpha", "beta", "gamma", "delta", "epsilon"],
+            "active": [True, False, True, False, True],
+        }
+    )
+
+    bf = BFast()
+    binary_data = bf.encode_packed(df, compress=True)
+    df_file = tmp_path / "arrow_df.bin"
+    output_json_file = tmp_path / "table_output.json"
+
+    with open(df_file, "wb") as f:
+        f.write(binary_data)
+
+    node_script = f"""
+    const fs = require('fs');
+    const {{ BFastTable }} = require('./client-ts/dist/table.js');
+
+    const bytes = fs.readFileSync('{df_file}');
+    const table = BFastTable.from(bytes);
+
+    const priceArray = Array.from(table.getFloat64Array('price'));
+    const volumeArray = Array.from(table.getFloat32Array('volume'));
+    const labelArray = table.getStringArray('label');
+    const activeArray = Array.from(table.getBooleanArray('active'));
+    const echarts = table.toECharts(['price', 'volume']);
+
+    const result = {{
+        rowCount: table.rowCount,
+        columnNames: table.columnNames,
+        prices: priceArray,
+        volumes: volumeArray,
+        labels: labelArray,
+        active: activeArray,
+        echartsDimensions: echarts.dimensions,
+        maxPrice: table.aggregate('price', 'max')
+    }};
+
+    fs.writeFileSync('{output_json_file}', JSON.stringify(result));
+    table.free();
+    """
+
+    res = subprocess.run(
+        ["node", "-e", node_script],
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode == 0, f"Node script failed: {res.stderr}"
+
+    with open(output_json_file) as f:
+        result = json.load(f)
+
+    assert result["rowCount"] == 5
+    assert result["columnNames"] == ["id", "price", "volume", "label", "active"]
+    assert result["prices"] == [10.5, 20.25, 30.75, 40.0, 50.5]
+    assert result["volumes"] == [100.0, 200.0, 300.0, 400.0, 500.0]
+    assert result["labels"] == ["alpha", "beta", "gamma", "delta", "epsilon"]
+    assert result["active"] == [1, 0, 1, 0, 1]
+    assert result["echartsDimensions"] == ["price", "volume"]
+    assert pytest.approx(result["maxPrice"]) == 50.5
+

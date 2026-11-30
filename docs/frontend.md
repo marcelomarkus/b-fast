@@ -71,9 +71,17 @@ installBFastAuto();
 
 ---
 
-## ⚡ Quick Start: `bfastFetch`
+## 🛠️ Manual Implementation Helpers (Advanced Control)
 
-The fastest and most ergonomic way to communicate with B-FAST endpoints:
+> [!IMPORTANT]
+> **Do you need manual implementation?**
+> If you already added `import 'bfast-client/auto'` at your application entry point, **you do NOT need to write any manual decoding code or rewrite your API calls**. Every native `fetch('/api/...')` with `response.json()` automatically negotiates and decodes B-FAST binary responses transparently.
+>
+> The classes and helper methods documented below (`bfastFetch`, `BFastTable`, `BFastDecoder`, `BFastStreamDecoder`) are designed **strictly for specialized scenarios where you explicitly want low-level manual control** (such as direct WebGL/WebGPU shader bindings, custom memory management, or background Web Worker pools).
+
+### ⚡ Standalone Fetch Helper: `bfastFetch`
+
+For applications that choose not to use the global auto-interceptor, `bfastFetch` provides an explicit, typed alternative:
 
 ```typescript
 import { bfastFetch } from 'bfast-client';
@@ -145,6 +153,118 @@ const results = await Promise.all(
 
 // Terminate pool workers when no longer needed
 pool.terminate();
+```
+
+---
+
+## 📊 Manual Columnar Engine: `BFastTable` (`bfast-client/table`) ⚡
+
+> [!TIP]
+> **When to use `BFastTable`:**
+> While standard `fetch()` with `bfast-client/auto` automatically decodes DataFrames into standard row objects (`Record<string, any>[]`), high-frequency or large-scale analytics (100,000+ to 1,000,000+ rows) can create heavy Garbage Collection pressure if converted into millions of individual JavaScript heap objects.
+>
+> Use **`BFastTable`** when you want **manual, zero-GC control** to extract contiguous `TypedArrays` directly for GPU shaders (WebGL/WebGPU) or visualization engines (Apache ECharts, Deck.gl, Plotly).
+
+### Basic Usage
+
+```typescript
+import { BFastTable } from 'bfast-client/table';
+
+// Decode raw binary buffer into zero-GC contiguous columnar memory
+const response = await fetch('/api/analytics/timeseries');
+const buffer = await response.arrayBuffer();
+const table = BFastTable.from(buffer);
+
+console.log(`Loaded ${table.rowCount} rows across columns:`, table.columnNames);
+
+// 1. Direct TypedArrays for WebGL / GPU
+const prices = table.getFloat64Array('price');
+const volumes = table.getFloat32Array('volume'); // Ready for GPU vertex attributes
+const timestamps = table.getBigInt64Array('timestamp');
+
+// 2. Validity Bitmaps & Null Checking
+const validity = table.getValidityBitmap('price'); // Uint8Array of 1s (valid) and 0s (null/NaN)
+const isSecondRowNull = table.isNull('price', 1);
+
+// 3. Vectorized Aggregations
+const maxPrice = table.aggregate('price', 'max');
+const avgVolume = table.aggregate('volume', 'avg');
+
+// 4. Free WebAssembly linear memory when finished (if created via WASM)
+table.free();
+```
+
+### Native Visualization Adapters (WebGL & GPU)
+
+`BFastTable` provides built-in zero-copy adapters for popular visualization frameworks:
+
+#### Apache ECharts (Dataset API)
+```typescript
+import * as echarts from 'echarts';
+import { BFastTable } from 'bfast-client/table';
+
+const table = BFastTable.from(binaryBuffer);
+
+const chart = echarts.init(document.getElementById('chart'));
+chart.setOption({
+    dataset: table.toECharts(['timestamp', 'price', 'volume']),
+    series: [
+        { type: 'line', encode: { x: 'timestamp', y: 'price' } }
+    ]
+});
+```
+
+#### Deck.gl (Direct Binary Layer Attributes)
+```typescript
+import { ScatterplotLayer } from '@deck.gl/layers';
+import { BFastTable } from 'bfast-client/table';
+
+const table = BFastTable.from(binaryBuffer);
+
+const layer = new ScatterplotLayer({
+    id: 'geo-points',
+    data: table.toDeckGL({
+        getPosition: { column: 'coords', size: 2, type: 'float32' },
+        getColor: { column: 'status_color', size: 1, type: 'uint8' },
+        getRadius: { column: 'magnitude', size: 1, type: 'float32' }
+    })
+});
+```
+
+#### Plotly.js (WebGL ScatterGL)
+```typescript
+import Plotly from 'plotly.js-dist-min';
+import { BFastTable } from 'bfast-client/table';
+
+const table = BFastTable.from(binaryBuffer);
+
+Plotly.newPlot('graph', [{
+    ...table.toPlotly(['x', 'y']),
+    type: 'scattergl',
+    mode: 'markers'
+}]);
+```
+
+### Streaming Chunk Concatenation
+When streaming large datasets in chunks, you can incrementally append or concatenate tables:
+
+```typescript
+import { decodeReadableStream } from 'bfast-client';
+import { BFastTable } from 'bfast-client/table';
+
+const response = await fetch('/api/telemetry/stream');
+let accumulatedTable: BFastTable | null = null;
+
+for await (const chunk of decodeReadableStream(response.body)) {
+    const chunkTable = BFastTable.from(chunk);
+    if (!accumulatedTable) {
+        accumulatedTable = chunkTable;
+    } else {
+        const next = accumulatedTable.append(chunkTable);
+        accumulatedTable.free();
+        accumulatedTable = next;
+    }
+}
 ```
 
 ---
