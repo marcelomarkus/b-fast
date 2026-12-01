@@ -130,7 +130,11 @@ class BFastNativeSender:
     """High-throughput native transport sender for B-FAST socket streams."""
 
     def __init__(
-        self, *, max_in_flight: int = 128, buffer_size: int = 65536
+        self,
+        *,
+        max_in_flight: int = 128,
+        buffer_size: int = 65536,
+        key: bytes | None = None,
     ) -> None: ...
     @property
     def is_native_active(self) -> bool: ...
@@ -163,6 +167,34 @@ class BFastNativeSender:
     def flush(self, sock_fd: int, *, non_blocking: bool = False) -> int: ...
     def close(self) -> None: ...
 
+class BFastSessionManager:
+    """Thread-safe ephemeral session negotiator for framework-agnostic Auto-E2EE."""
+
+    def __init__(self, ttl_seconds: int = 3600, max_sessions: int = 10000) -> None: ...
+    def negotiate(
+        self,
+        client_key_exchange: str | None = None,
+        session_id: str | None = None,
+    ) -> tuple[bytes, str | None, str] | None: ...
+    def lookup_session(self, session_id: str) -> bytes | None: ...
+    @property
+    def active_sessions(self) -> int: ...
+    def clear(self) -> None: ...
+
+def generate_key() -> bytes:
+    """Generate a cryptographically secure 32-byte key."""
+    ...
+
+def generate_keypair() -> tuple[bytes, bytes]:
+    """Generate an ephemeral (private_key, public_key) pair."""
+    ...
+
+def derive_shared_key(
+    private_key: bytes, peer_public_key: bytes, is_initiator: bool = True
+) -> bytes:
+    """Derive a 32-byte symmetric key from private key and peer public key."""
+    ...
+
 def is_native_available() -> bool:
     """Return True if native kernel socket transport is supported on this platform."""
     ...
@@ -173,5 +205,10 @@ def send_native_socket(sock_fd: int, data: bytes, *, non_blocking: bool = False)
 
 class BFastError(Exception):
     """Base exception for B-FAST operations."""
+
+    pass
+
+class AuthenticationError(ValueError):
+    """Raised when encrypted payload authentication or key validation fails."""
 
     pass

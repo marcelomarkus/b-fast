@@ -2,23 +2,33 @@ import * as lz4 from 'lz4js';
 import { initWasmLz4Sync, base64ToUint8Array } from './wasm';
 import {
     AuthenticationError,
+    BFastClientSessionManager,
     decryptFramePayload,
     decryptPayload,
+    defaultClientSessionManager,
     encryptFramePayload,
     encryptPayload,
     FRAME_ENCRYPTED,
+    HandshakeRequestContext,
     isEncryptedPayload,
+    SESSION_HEADER,
 } from './crypto';
 
 export {
     AuthenticationError,
+    BFastClientSessionManager,
+    defaultClientSessionManager,
     generateKey,
+    generateKeyPair,
+    deriveSharedKey,
     encryptPayload,
     decryptPayload,
     isEncryptedPayload,
     encryptFramePayload,
     decryptFramePayload,
     FRAME_ENCRYPTED,
+    KEY_EXCHANGE_HEADER,
+    SESSION_HEADER,
 } from './crypto';
 
 const UTF8_DECODER = new TextDecoder();
@@ -398,6 +408,16 @@ export class BFastDecoder {
      */
     static getWasmDecoder(): WasmDecoderFn | undefined {
         return this._wasmDecoder;
+    }
+
+    /**
+     * Instance method delegating to BFastDecoder.decode.
+     */
+    decode<T = any>(
+        buffer: ArrayBuffer | Uint8Array,
+        optionsOrCompressed?: boolean | DecodeOptions<T>
+    ): T {
+        return BFastDecoder.decode<T>(buffer, optionsOrCompressed);
     }
 
     /**
@@ -1055,9 +1075,43 @@ export class BFastEncoder {
         }
         return finalPayload;
     }
+
+    /**
+     * Instance method delegating to BFastEncoder.encode.
+     */
+    encode(data: any, options?: EncodeOptions): Uint8Array {
+        return BFastEncoder.encode(data, options);
+    }
 }
 
 export class BFastStreamEncoder {
+    private defaultKey?: Uint8Array;
+    private defaultCompress: boolean;
+
+    constructor(options?: { compress?: boolean; key?: Uint8Array | ArrayBuffer }) {
+        this.defaultCompress = !!options?.compress;
+        if (options?.key) {
+            this.defaultKey =
+                options.key instanceof Uint8Array ? options.key : new Uint8Array(options.key);
+        }
+    }
+
+    encodeFrame(
+        objOrBytes: any,
+        optionsOrCompress?: boolean | { compress?: boolean; key?: Uint8Array | ArrayBuffer }
+    ): Uint8Array {
+        if (typeof optionsOrCompress === 'boolean') {
+            return BFastStreamEncoder.encodeFrame(objOrBytes, {
+                compress: optionsOrCompress,
+                key: this.defaultKey,
+            });
+        }
+        return BFastStreamEncoder.encodeFrame(objOrBytes, {
+            compress: optionsOrCompress?.compress ?? this.defaultCompress,
+            key: optionsOrCompress?.key ?? this.defaultKey,
+        });
+    }
+
     static getHandshake(): Uint8Array {
         return new Uint8Array([0x42, 0x53, STREAM_VERSION, 0x00]);
     }
@@ -1125,12 +1179,14 @@ export interface BFastFetchOptions<T = any> extends Omit<RequestInit, 'body'> {
     schema?: SchemaValidator<T>;
     decryptKey?: Uint8Array | ArrayBuffer;
     encryptKey?: Uint8Array | ArrayBuffer;
+    encrypt?: boolean | 'auto';
+    sessionManager?: BFastClientSessionManager;
 }
 
 /**
  * High-level fetch wrapper for B-FAST endpoints.
  * Automatically manages Accept/Content-Type headers, serializes request bodies,
- * and decodes binary B-FAST responses into strongly-typed objects.
+ * negotiates optional Auto-E2EE, and decodes binary B-FAST responses.
  */
 export async function bfastFetch<T = any>(
     input: RequestInfo | URL,
@@ -1139,6 +1195,12 @@ export async function bfastFetch<T = any>(
     const headers = new Headers(init?.headers);
     if (!headers.has('Accept')) {
         headers.set('Accept', 'application/x-bfast, application/octet-stream, */*');
+    }
+
+    const sessionMgr = init?.sessionManager || defaultClientSessionManager;
+    let handshakeCtx: HandshakeRequestContext | undefined = undefined;
+    if (init?.encrypt !== false && !init?.decryptKey) {
+        handshakeCtx = sessionMgr.attachHandshakeHeaders(headers, input);
     }
 
     let body: BodyInit | null | undefined = undefined;
@@ -1153,9 +1215,17 @@ export async function bfastFetch<T = any>(
         ) {
             body = init.body as BodyInit;
         } else {
+            let resolvedEncryptKey: Uint8Array | ArrayBuffer | undefined = init.encryptKey;
+            if (!resolvedEncryptKey && (init.encrypt === 'auto' || init.encrypt === true)) {
+                const sess = await sessionMgr.ensureSessionKey(input, fetch, headers);
+                resolvedEncryptKey = sess.key;
+                headers.set(SESSION_HEADER, sess.sessionId);
+                handshakeCtx = sessionMgr.attachHandshakeHeaders(headers, input);
+            }
+
             body = BFastEncoder.encode(init.body, {
                 compress: init.compress,
-                key: init.encryptKey,
+                key: resolvedEncryptKey,
             }) as unknown as BodyInit;
             if (!headers.has('Content-Type')) {
                 headers.set('Content-Type', 'application/x-bfast');
@@ -1174,10 +1244,63 @@ export async function bfastFetch<T = any>(
     }
 
     const buffer = await response.arrayBuffer();
-    return BFastDecoder.decode<T>(buffer, {
+    const bytes = new Uint8Array(buffer);
+    const wasEncrypted = isEncryptedPayload(bytes);
+    const resolvedDecryptKey = wasEncrypted
+        ? handshakeCtx
+            ? sessionMgr.resolveResponseKey(response, handshakeCtx, init?.decryptKey)
+            : init?.decryptKey
+        : init?.decryptKey;
+
+    return BFastDecoder.decode<T>(bytes, {
         typedArrays: init?.typedArrays,
         schema: init?.schema,
-        key: init?.decryptKey,
+        key: resolvedDecryptKey,
+    });
+}
+
+/**
+ * High-level streaming fetch helper supporting both unencrypted streams,
+ * explicit `decryptKey`, and automatic E2EE (`encrypt: 'auto'`).
+ */
+export async function* bfastStreamFetch<T = any>(
+    input: RequestInfo | URL,
+    init?: BFastFetchOptions<T> & StreamDecodeOptions<T>
+): AsyncGenerator<T, void, unknown> {
+    const headers = new Headers(init?.headers);
+    if (!headers.has('Accept')) {
+        headers.set('Accept', 'application/x-bfast-stream, application/x-bfast, */*');
+    }
+
+    const sessionMgr = init?.sessionManager || defaultClientSessionManager;
+    const explicitKey = init?.key || init?.decryptKey;
+    let handshakeCtx: HandshakeRequestContext | undefined = undefined;
+    if (init?.encrypt !== false && !explicitKey) {
+        handshakeCtx = sessionMgr.attachHandshakeHeaders(headers, input);
+    }
+
+    const response = await fetch(input, {
+        ...init,
+        headers,
+    });
+
+    if (!response.ok) {
+        throw new BFastError(`HTTP error ${response.status}: ${response.statusText}`);
+    }
+    if (!response.body) {
+        throw new BFastError('Streaming response has no readable body');
+    }
+
+    const resolvedKey = handshakeCtx
+        ? sessionMgr.resolveResponseKey(response, handshakeCtx, explicitKey)
+        : explicitKey;
+
+    yield* decodeStream<T>(response.body, {
+        maxFrameSize: init?.maxFrameSize,
+        expectHandshake: init?.expectHandshake,
+        typedArrays: init?.typedArrays,
+        schema: init?.schema,
+        key: resolvedKey,
     });
 }
 

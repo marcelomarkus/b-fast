@@ -1,4 +1,11 @@
-import { BFastDecoder } from './index';
+import { BFastDecoder, BFastEncoder } from './index';
+import {
+    BFastClientSessionManager,
+    defaultClientSessionManager,
+    HandshakeRequestContext,
+    isEncryptedPayload,
+    SESSION_HEADER,
+} from './crypto';
 
 /**
  * Event detail emitted when a B-FAST response is intercepted and decoded.
@@ -8,8 +15,33 @@ export interface BFastResponseEventDetail {
     status: number;
     contentLength?: number;
     originalLength?: number;
+    encrypted?: boolean;
     durationMs: number;
     timestamp: number;
+}
+
+export interface BFastAutoOptions {
+    /**
+     * Explicit 32-byte key for encrypting/decrypting payloads across intercepted fetch calls.
+     */
+    key?: Uint8Array | ArrayBuffer;
+    /**
+     * Automatic E2EE mode ('auto' by default, enabling 0-RTT negotiation when supported by the server).
+     * Set to false to disable attaching key-exchange headers.
+     */
+    encrypt?: boolean | 'auto';
+    /**
+     * Automatically encode and encrypt outgoing JSON request bodies (POST/PUT/PATCH).
+     */
+    encryptRequests?: boolean;
+    /**
+     * Compress outgoing B-FAST request bodies when encryptRequests is enabled (default: true).
+     */
+    compressRequests?: boolean;
+    /**
+     * Custom session manager instance.
+     */
+    sessionManager?: BFastClientSessionManager;
 }
 
 export type BFastResponseListener = (detail: BFastResponseEventDetail) => void;
@@ -34,14 +66,32 @@ interface GlobalScope {
 
 let originalFetchRef: typeof fetch | null = null;
 let currentScope: GlobalScope | null = null;
+let autoConfig: BFastAutoOptions = {
+    encrypt: 'auto',
+    encryptRequests: false,
+    compressRequests: true,
+};
 
-function patchResponseIfBFast(response: Response, input: RequestInfo | URL): Response {
+/**
+ * Update global configuration for `bfast-client/auto` (e.g. setting an explicit `key` or `encryptRequests: true`).
+ */
+export function configureBFastAuto(options: BFastAutoOptions): void {
+    autoConfig = {
+        ...autoConfig,
+        ...options,
+    };
+}
+
+function patchResponseIfBFast(
+    response: Response,
+    input: RequestInfo | URL,
+    handshakeCtx?: HandshakeRequestContext
+): Response {
     const contentType = response.headers.get('content-type') || '';
     if (!contentType.includes('application/x-bfast') && !contentType.includes('application/vnd.bfast')) {
         return response;
     }
 
-    // Mark response as B-FAST accelerated
     Object.defineProperty(response, 'isBFast', {
         value: true,
         writable: true,
@@ -53,6 +103,15 @@ function patchResponseIfBFast(response: Response, input: RequestInfo | URL): Res
     let hasParsed = false;
     const originalClone = response.clone.bind(response);
 
+    const sessionMgr = autoConfig.sessionManager || defaultClientSessionManager;
+    const resolvedKey = handshakeCtx
+        ? sessionMgr.resolveResponseKey(response, handshakeCtx, autoConfig.key)
+        : autoConfig.key
+          ? autoConfig.key instanceof Uint8Array
+              ? autoConfig.key
+              : new Uint8Array(autoConfig.key)
+          : undefined;
+
     response.json = async function <T = any>(): Promise<T> {
         if (hasParsed) {
             return cachedParsed as T;
@@ -60,7 +119,12 @@ function patchResponseIfBFast(response: Response, input: RequestInfo | URL): Res
 
         const startTime = typeof performance !== 'undefined' ? performance.now() : Date.now();
         const buffer = await response.arrayBuffer();
-        cachedParsed = BFastDecoder.decode<T>(buffer);
+        const bytes = new Uint8Array(buffer);
+        const wasEncrypted = isEncryptedPayload(bytes);
+
+        cachedParsed = BFastDecoder.decode<T>(bytes, {
+            key: wasEncrypted ? resolvedKey : undefined,
+        });
         hasParsed = true;
 
         const endTime = typeof performance !== 'undefined' ? performance.now() : Date.now();
@@ -91,11 +155,11 @@ function patchResponseIfBFast(response: Response, input: RequestInfo | URL): Res
             status: response.status,
             contentLength,
             originalLength,
+            encrypted: wasEncrypted,
             durationMs,
             timestamp: Date.now(),
         };
 
-        // Notify in-process listeners
         for (const listener of listeners) {
             try {
                 listener(detail);
@@ -104,7 +168,6 @@ function patchResponseIfBFast(response: Response, input: RequestInfo | URL): Res
             }
         }
 
-        // Notify browser window for DevTools extension / Inspector
         if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
             try {
                 window.dispatchEvent(new CustomEvent('bfast:response', { detail }));
@@ -118,7 +181,7 @@ function patchResponseIfBFast(response: Response, input: RequestInfo | URL): Res
 
     response.clone = function (): Response {
         const cloned = originalClone();
-        return patchResponseIfBFast(cloned, input);
+        return patchResponseIfBFast(cloned, input, handshakeCtx);
     };
 
     return response;
@@ -131,11 +194,36 @@ export function isBFastAutoInstalled(): boolean {
     return originalFetchRef !== null;
 }
 
+function isOptionsObject(val: any): val is BFastAutoOptions {
+    return (
+        val !== null &&
+        typeof val === 'object' &&
+        typeof val.fetch !== 'function' &&
+        ('key' in val ||
+            'encrypt' in val ||
+            'encryptRequests' in val ||
+            'compressRequests' in val ||
+            'sessionManager' in val)
+    );
+}
+
 /**
- * Install transparent B-FAST fetch acceleration.
- * Automatically adds B-FAST Accept headers and transparently decodes .json() when server responds with B-FAST.
+ * Install transparent B-FAST fetch acceleration (and optional/auto E2EE).
  */
-export function installBFastAuto(target?: GlobalScope): void {
+export function installBFastAuto(
+    targetOrOptions?: GlobalScope | BFastAutoOptions,
+    maybeOptions?: BFastAutoOptions
+): void {
+    let target: GlobalScope | undefined;
+    if (isOptionsObject(targetOrOptions)) {
+        configureBFastAuto(targetOrOptions);
+    } else {
+        target = targetOrOptions;
+        if (maybeOptions) {
+            configureBFastAuto(maybeOptions);
+        }
+    }
+
     const scope: GlobalScope =
         target ||
         (typeof globalThis !== 'undefined'
@@ -151,7 +239,7 @@ export function installBFastAuto(target?: GlobalScope): void {
     }
 
     if (originalFetchRef !== null) {
-        return; // Already installed
+        return; // Already installed (configuration updated above if options provided)
     }
 
     originalFetchRef = scope.fetch;
@@ -181,18 +269,70 @@ export function installBFastAuto(target?: GlobalScope): void {
             headers.set('Accept', `application/x-bfast, ${accept}`);
         }
 
+        const sessionMgr = autoConfig.sessionManager || defaultClientSessionManager;
+        let handshakeCtx: HandshakeRequestContext | undefined = undefined;
+        if (autoConfig.encrypt !== false && !autoConfig.key) {
+            handshakeCtx = sessionMgr.attachHandshakeHeaders(headers, input);
+        }
+
+        let effectiveInit = init;
+
+        // Optional automatic JSON request body encryption
+        if (autoConfig.encryptRequests && init?.body && typeof init.body === 'string') {
+            const ct = (headers.get('Content-Type') || '').toLowerCase();
+            if (!ct || ct.includes('application/json')) {
+                let parsedJson: any;
+                let validJson = false;
+                try {
+                    parsedJson = JSON.parse(init.body);
+                    validJson = true;
+                } catch {
+                    validJson = false;
+                }
+
+                if (validJson) {
+                    let reqKey: Uint8Array | undefined;
+                    if (autoConfig.key) {
+                        reqKey =
+                            autoConfig.key instanceof Uint8Array
+                                ? autoConfig.key
+                                : new Uint8Array(autoConfig.key);
+                    } else if (autoConfig.encrypt !== false) {
+                        const sess = await sessionMgr.ensureSessionKey(
+                            input,
+                            originalFetchRef!,
+                            headers
+                        );
+                        reqKey = sess.key;
+                        headers.set(SESSION_HEADER, sess.sessionId);
+                        handshakeCtx = sessionMgr.attachHandshakeHeaders(headers, input);
+                    }
+
+                    const encodedBody = BFastEncoder.encode(parsedJson, {
+                        compress: autoConfig.compressRequests ?? true,
+                        key: reqKey,
+                    });
+                    headers.set('Content-Type', 'application/x-bfast');
+                    effectiveInit = {
+                        ...init,
+                        body: encodedBody as unknown as BodyInit,
+                    };
+                }
+            }
+        }
+
         let response: Response;
-        if (isInputRequest && !init) {
+        if (isInputRequest && !effectiveInit) {
             const req = new Request(input as Request, { headers });
             response = await originalFetchRef!(req);
         } else {
             response = await originalFetchRef!(input, {
-                ...init,
+                ...effectiveInit,
                 headers,
             });
         }
 
-        return patchResponseIfBFast(response, input);
+        return patchResponseIfBFast(response, input, handshakeCtx);
     };
 }
 

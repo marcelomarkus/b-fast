@@ -1,5 +1,23 @@
 import { BFastDecoder } from "./index";
+import {
+    AuthenticationError,
+    BFastClientSessionManager,
+    decryptPayload,
+    defaultClientSessionManager,
+    HandshakeRequestContext,
+    isEncryptedPayload,
+} from "./crypto";
 import { getWasmTableBindings, initWasmLz4Sync, WasmTableBindings } from "./wasm";
+
+export interface BFastTableOptions {
+    key?: Uint8Array | ArrayBuffer;
+}
+
+export interface BFastTableFetchOptions extends RequestInit {
+    decryptKey?: Uint8Array | ArrayBuffer;
+    encrypt?: boolean | "auto";
+    sessionManager?: BFastClientSessionManager;
+}
 
 export type AggregateOp = "sum" | "avg" | "min" | "max" | "count";
 export type FilterOp = "==" | "!=" | "<" | "<=" | ">" | ">=";
@@ -56,11 +74,29 @@ export class BFastTable {
     }
 
     /**
-     * Create a BFastTable from a B-FAST binary buffer.
+     * Create a BFastTable from a B-FAST binary buffer (standard or encrypted).
      * Uses zero-GC WebAssembly linear memory layout when available.
      */
-    public static from(data: Uint8Array | ArrayBuffer): BFastTable {
-        const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+    public static from(data: Uint8Array | ArrayBuffer, options?: BFastTableOptions): BFastTable {
+        let bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+        let decryptedCompressed: boolean | undefined = undefined;
+
+        if (isEncryptedPayload(bytes)) {
+            if (!options?.key) {
+                throw new AuthenticationError(
+                    "Payload is encrypted. A 32-byte key must be provided."
+                );
+            }
+            const keyBytes =
+                options.key instanceof Uint8Array ? options.key : new Uint8Array(options.key);
+            const decrypted = decryptPayload(bytes, keyBytes);
+            bytes = decrypted.plaintext;
+            decryptedCompressed = decrypted.isCompressed;
+        } else if (options?.key) {
+            throw new AuthenticationError(
+                "Decryption key was provided, but the payload is not an encrypted B-FAST payload."
+            );
+        }
 
         // Try initializing WASM if not already available
         let bindings = getWasmTableBindings();
@@ -117,7 +153,7 @@ export class BFastTable {
         }
 
         // Fallback: parse via BFastDecoder and build columnar representation in JS
-        const decoded = BFastDecoder.decode(bytes);
+        const decoded = BFastDecoder.decode(bytes, { isCompressed: decryptedCompressed });
         if (Array.isArray(decoded)) {
             const rowCount = decoded.length;
             if (rowCount === 0) {
@@ -172,6 +208,46 @@ export class BFastTable {
         }
 
         throw new Error("Cannot create BFastTable: payload is neither a list of objects nor a columnar dictionary");
+    }
+
+    /**
+     * Fetch a columnar/DataFrame endpoint and decode directly into a BFastTable,
+     * supporting both automatic E2EE negotiation and explicit `decryptKey`.
+     */
+    public static async fetch(
+        input: RequestInfo | URL,
+        init?: BFastTableFetchOptions
+    ): Promise<BFastTable> {
+        const headers = new Headers(init?.headers || {});
+        if (!headers.has("Accept")) {
+            headers.set("Accept", "application/x-bfast, application/octet-stream, */*");
+        }
+
+        const sessionMgr = init?.sessionManager || defaultClientSessionManager;
+        let handshakeCtx: HandshakeRequestContext | undefined = undefined;
+        if (init?.encrypt !== false && !init?.decryptKey) {
+            handshakeCtx = sessionMgr.attachHandshakeHeaders(headers, input);
+        }
+
+        const response = await fetch(input, {
+            ...init,
+            headers,
+        });
+
+        if (!response.ok) {
+            throw new Error(`HTTP error ${response.status}: ${response.statusText}`);
+        }
+
+        const buffer = await response.arrayBuffer();
+        const bytes = new Uint8Array(buffer);
+        const wasEncrypted = isEncryptedPayload(bytes);
+        const resolvedKey = wasEncrypted
+            ? handshakeCtx
+                ? sessionMgr.resolveResponseKey(response, handshakeCtx, init?.decryptKey)
+                : init?.decryptKey
+            : undefined;
+
+        return BFastTable.from(bytes, resolvedKey ? { key: resolvedKey } : undefined);
     }
 
     public get rowCount(): number {
