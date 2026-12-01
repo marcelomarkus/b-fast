@@ -34,7 +34,7 @@ B-FAST is an ultra-high performance binary serialization protocol, developed in 
 | **Browser DevTools** | ✅ Native readable text | ❌ Raw unreadable binary | **⚡ [B-FAST Inspector](https://chromewebstore.google.com/detail/b-fast-inspector/nbjopcagmflkmgfppkeijcpbkobkgehp) Extension** |
 | **Streaming Throughput** | ~22,000 frames/s | Moderate | **🚀 > 3,100,000 frames/s** |
 | **Scientific & NumPy Data** | Slow array serialization | Manual raw bytes | **⚡ Native Array Speed (14-96x)** |
-| **Application-Layer E2EE** | ❌ None (Transport only) | ❌ Manual encryption | **🔒 Native AEAD (32B Overhead)** |
+| **Application-Layer E2EE** | ❌ None (Transport only) | ❌ Manual encryption | **🔒 Native E2EE (Encrypted Wire)** |
 
 ## 🚀 Features & Architecture
 
