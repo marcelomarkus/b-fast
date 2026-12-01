@@ -28,7 +28,9 @@ class BFastResponse(Response):
 
     media_type = "application/x-bfast"
 
-    def __init__(self, content: Any = None, **kwargs: Any) -> None:
+    def __init__(
+        self, content: Any = None, key: bytes | None = None, **kwargs: Any
+    ) -> None:
         if not FASTAPI_AVAILABLE:
             raise ImportError(
                 "FastAPI/Starlette is required to use BFastResponse. "
@@ -39,12 +41,13 @@ class BFastResponse(Response):
         from ._b_fast import BFast
 
         self.encoder = BFast()
+        self.key = key
         super().__init__(content=content, **kwargs)
 
     def render(self, content: Any) -> bytes:
         if content is None:
             return b""
-        return self.encoder.encode_packed(content, compress=True)
+        return self.encoder.encode_packed(content, compress=True, key=self.key)
 
 
 class BFastStreamingResponse(StreamingResponse):
@@ -68,6 +71,7 @@ class BFastStreamingResponse(StreamingResponse):
         background: Any = None,
         native: bool = False,
         chunk_size: int = 65536,
+        key: bytes | None = None,
         **kwargs: Any,
     ) -> None:
         if not FASTAPI_AVAILABLE:
@@ -78,7 +82,8 @@ class BFastStreamingResponse(StreamingResponse):
 
         from .streaming import BFastStreamEncoder, is_async_iterable
 
-        self.encoder = BFastStreamEncoder()
+        self.key = key
+        self.encoder = BFastStreamEncoder(key=key)
         self.compress = compress
         self.include_handshake = include_handshake
         self.include_eos = include_eos

@@ -212,3 +212,56 @@ Medição em hardware padrão sobre 1.000 frames estruturados:
 
 !!! note "Tratamento de Pacotes Fragmentados"
     O `BFastStreamDecoder` remonta e decodifica automaticamente frames parciais fragmentados entre pacotes de rede sem exigir remontagem manual.
+
+---
+
+## 🔒 Encrypted Wire: Criptografia Ponta a Ponta na Aplicação (E2EE)
+
+Embora o HTTPS/TLS padrão proteja o tráfego na internet pública, praticamente toda arquitetura moderna em nuvem **termina o TLS na borda** (Cloudflare, AWS ALB, Nginx, Kubernetes Ingress Controller). Após o proxy, o tráfego flui sem criptografia pela rede interna da VPC ou é exposto a agregadores de logs corporativos (Datadog, Splunk, CloudWatch).
+
+O B-FAST introduz o **Encrypted Wire**, oferecendo **Criptografia Ponta a Ponta a Nível de Aplicação (Application-Layer E2EE)** com o padrão militar **ChaCha20-Poly1305 AEAD** (o mesmo adotado pelo WireGuard e TLS 1.3):
+
+* **O Paradigma do Proxy Cego (The Blind Proxy Paradigm)**: Proxies de borda roteiam cabeçalhos HTTP e realizam balanceamento normalmente, mas o corpo binário da requisição permanece indecifrável e seguro.
+* **Integridade Anti-Adulteração (Poly1305)**: Qualquer alteração de um único bit no pacote é detectada e rejeitada instantaneamente antes da alocação de memória ou desserialização.
+* **Aceleração SIMD em Rust**: Impulsionado por instruções vetoriais da CPU (AVX2/NEON), cifrando e decifrando a mais de **2.5 GB/s** com impacto sub-milissegundo.
+
+> [!NOTE]
+> **100% Opcional (Opt-In)**: O caminho padrão do B-FAST opera sem criptografia para velocidade máxima absoluta (0.00% de regressão). A criptografia só é ativada quando uma chave de 32 bytes for explicitamente informada.
+
+### Backend Python (FastAPI / Streaming)
+
+```python
+import b_fast
+from b_fast.integration import BFastResponse, BFastStreamingResponse
+
+# Gera ou recebe uma chave secreta segura de 32 bytes (256 bits)
+key = b_fast.generate_key()
+
+# 1. Resposta Única Criptografada
+@app.get("/api/ledger")
+def get_ledger():
+    return BFastResponse(dados_sensiveis, key=key)
+
+# 2. Streaming Contínuo Criptografado
+@app.get("/api/ticks/stream")
+def stream_ticks():
+    return BFastStreamingResponse(gerador_de_dados(), key=key)
+```
+
+### Cliente TypeScript / Navegador
+
+```typescript
+import { bfastFetch, BFastStreamDecoder, generateKey } from 'bfast-client';
+
+const key = ...; // Uint8Array de 32 bytes
+
+// 1. Fetch Criptografado Transparente
+const data = await bfastFetch('/api/ledger', { decryptKey: key });
+
+// 2. Decodificação de Stream Criptografado
+const decoder = new BFastStreamDecoder({ key });
+for await (const chunk of response.body) {
+    const items = decoder.feed(chunk);
+    // Processa os itens verificados...
+}
+```

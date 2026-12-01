@@ -17,6 +17,7 @@ use std::borrow::Cow;
 use std::ptr;
 
 pub mod arrow;
+pub mod crypto;
 mod errors;
 pub mod lazy;
 pub mod native;
@@ -245,9 +246,15 @@ impl BFast {
         })
     }
 
-    #[pyo3(signature = (obj, compress = true))]
-    pub fn encode_packed(&mut self, obj: &Bound<'_, PyAny>, compress: bool) -> PyResult<PyObject> {
-        if !compress && unsafe { pyo3::ffi::PyList_CheckExact(obj.as_ptr()) != 0 } {
+    #[pyo3(signature = (obj, compress = true, key = None))]
+    pub fn encode_packed(
+        &mut self,
+        obj: &Bound<'_, PyAny>,
+        compress: bool,
+        key: Option<&[u8]>,
+    ) -> PyResult<PyObject> {
+        if key.is_none() && !compress && unsafe { pyo3::ffi::PyList_CheckExact(obj.as_ptr()) != 0 }
+        {
             let list = unsafe { obj.cast_unchecked::<PyList>() };
             let list_len = if self.fast_cpython_abi {
                 unsafe { *(list.as_ptr().byte_add(16) as *const isize) as usize }
@@ -266,6 +273,11 @@ impl BFast {
         } else {
             &self.work_buffer
         };
+        if let Some(k) = key {
+            let encrypted = crypto::encrypt_payload(slice, k, self.last_was_compressed)
+                .map_err(|e| errors::AuthenticationError::new_err(e.to_string()))?;
+            return Self::create_pybytes_fast(obj.py(), &encrypted);
+        }
         Self::create_pybytes_fast(obj.py(), slice)
     }
 
@@ -303,21 +315,55 @@ impl BFast {
         Ok(Some(pybytes))
     }
 
-    #[pyo3(signature = (obj, compress = true))]
-    pub fn encode(&mut self, obj: &Bound<'_, PyAny>, compress: bool) -> PyResult<PyObject> {
-        self.encode_packed(obj, compress)
+    #[pyo3(signature = (obj, compress = true, key = None))]
+    pub fn encode(
+        &mut self,
+        obj: &Bound<'_, PyAny>,
+        compress: bool,
+        key: Option<&[u8]>,
+    ) -> PyResult<PyObject> {
+        self.encode_packed(obj, compress, key)
     }
 
-    #[pyo3(signature = (obj, *, compress = true))]
-    pub fn encode_frame(&mut self, obj: &Bound<'_, PyAny>, compress: bool) -> PyResult<PyObject> {
+    #[pyo3(signature = (obj, *, compress = true, key = None))]
+    pub fn encode_frame(
+        &mut self,
+        obj: &Bound<'_, PyAny>,
+        compress: bool,
+        key: Option<&[u8]>,
+    ) -> PyResult<PyObject> {
         let py = obj.py();
         self.encode_packed_internal(obj, compress)?;
         let is_compressed = if self.last_was_compressed { 1u8 } else { 0u8 };
-        let slice_len = if self.last_was_compressed {
-            self.compressed_buffer.len()
+        let slice = if self.last_was_compressed {
+            &self.compressed_buffer
         } else {
-            self.work_buffer.len()
+            &self.work_buffer
         };
+
+        if let Some(k) = key {
+            let encrypted = crypto::encrypt_frame_payload(slice, k, self.last_was_compressed)
+                .map_err(|e| errors::AuthenticationError::new_err(e.to_string()))?;
+            let len = encrypted.len() as u32;
+            let total_len = 6 + encrypted.len();
+            unsafe {
+                let ptr = pyo3::ffi::PyBytes_FromStringAndSize(
+                    ptr::null(),
+                    total_len as pyo3::ffi::Py_ssize_t,
+                );
+                if ptr.is_null() {
+                    return Err(PyErr::fetch(py));
+                }
+                let dst = pyo3::ffi::PyBytes_AsString(ptr) as *mut u8;
+                ptr::write_unaligned(dst as *mut u32, len.to_le());
+                *dst.add(4) = crate::streaming::FRAME_ENCRYPTED;
+                *dst.add(5) = is_compressed;
+                ptr::copy_nonoverlapping(encrypted.as_ptr(), dst.add(6), encrypted.len());
+                return Ok(py_from_owned_ptr(py, ptr));
+            }
+        }
+
+        let slice_len = slice.len();
         let len = slice_len as u32;
         let total_len = 6 + slice_len;
         unsafe {
@@ -332,11 +378,7 @@ impl BFast {
             ptr::write_unaligned(dst as *mut u32, len.to_le());
             *dst.add(4) = crate::streaming::FRAME_DATA;
             *dst.add(5) = is_compressed;
-            let src_ptr = if self.last_was_compressed {
-                self.compressed_buffer.as_ptr()
-            } else {
-                self.work_buffer.as_ptr()
-            };
+            let src_ptr = slice.as_ptr();
             ptr::copy_nonoverlapping(src_ptr, dst.add(6), slice_len);
             Ok(py_from_owned_ptr(py, ptr))
         }
@@ -361,43 +403,64 @@ impl BFast {
         .into_any())
     }
 
-    #[pyo3(signature = (bytes, decompress = true))]
+    #[pyo3(signature = (bytes, decompress = true, key = None))]
     pub fn decode_packed(
         &mut self,
         py: Python,
         bytes: &[u8],
         decompress: bool,
+        key: Option<&[u8]>,
     ) -> PyResult<PyObject> {
-        let decompressed_data: &[u8] = if decompress {
-            if bytes.len() < 2 {
+        let (actual_data, need_decompress) = if crypto::is_encrypted_payload(bytes) {
+            let k = key.ok_or_else(|| {
+                errors::AuthenticationError::new_err(
+                    "Payload is encrypted. A 32-byte key must be provided.",
+                )
+            })?;
+            let (decrypted, is_comp) = crypto::decrypt_payload(bytes, k)
+                .map_err(|e| errors::AuthenticationError::new_err(e.to_string()))?;
+            self.work_buffer = decrypted;
+            (&self.work_buffer[..], is_comp)
+        } else {
+            if key.is_some() {
+                return Err(errors::AuthenticationError::new_err(
+                    "Decryption key was provided, but the payload is not an encrypted B-FAST payload.",
+                ));
+            }
+            (bytes, decompress)
+        };
+
+        let decompressed_data: &[u8] = if need_decompress {
+            if actual_data.len() < 2 {
                 return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
                     "Buffer too small for B-FAST payload",
                 ));
             }
-            if &bytes[0..2] == b"BF" {
-                bytes
+            if &actual_data[0..2] == b"BF" {
+                actual_data
             } else {
-                if bytes.len() < 4 {
+                if actual_data.len() < 4 {
                     return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
                         "Buffer too small for compressed B-FAST data",
                     ));
                 }
                 let uncompressed_size =
-                    u32::from_le_bytes(bytes[0..4].try_into().unwrap()) as usize;
+                    u32::from_le_bytes(actual_data[0..4].try_into().unwrap()) as usize;
                 self.decompress_buffer.clear();
                 self.decompress_buffer.resize(uncompressed_size, 0);
 
-                if lz4_flex::decompress_into(&bytes[4..], &mut self.decompress_buffer).is_ok() {
+                if lz4_flex::decompress_into(&actual_data[4..], &mut self.decompress_buffer).is_ok()
+                {
                     &self.decompress_buffer
                 } else {
-                    let decompressed = decompress_packed(bytes)
+                    let decompressed = decompress_packed(actual_data)
                         .map_err(pyo3::exceptions::PyValueError::new_err)?;
                     self.decompress_buffer = decompressed.into_owned();
                     &self.decompress_buffer
                 }
             }
         } else {
-            bytes
+            actual_data
         };
 
         if decompressed_data.len() < 6 {
@@ -463,45 +526,70 @@ impl BFast {
         parser.parse()
     }
 
-    #[pyo3(signature = (bytes, decompress = true))]
-    pub fn decode(&mut self, py: Python, bytes: &[u8], decompress: bool) -> PyResult<PyObject> {
-        self.decode_packed(py, bytes, decompress)
+    #[pyo3(signature = (bytes, decompress = true, key = None))]
+    pub fn decode(
+        &mut self,
+        py: Python,
+        bytes: &[u8],
+        decompress: bool,
+        key: Option<&[u8]>,
+    ) -> PyResult<PyObject> {
+        self.decode_packed(py, bytes, decompress, key)
     }
 
-    #[pyo3(signature = (bytes, decompress = true))]
+    #[pyo3(signature = (bytes, decompress = true, key = None))]
     pub fn decode_lazy(
         &mut self,
         _py: Python,
         bytes: &[u8],
         decompress: bool,
+        key: Option<&[u8]>,
     ) -> PyResult<lazy::BFastLazyView> {
-        let decompressed_data: Arc<Vec<u8>> = if decompress {
-            if bytes.len() < 2 {
+        let (actual_data, need_decompress) = if crypto::is_encrypted_payload(bytes) {
+            let k = key.ok_or_else(|| {
+                errors::AuthenticationError::new_err(
+                    "Payload is encrypted. A 32-byte key must be provided.",
+                )
+            })?;
+            let (decrypted, is_comp) = crypto::decrypt_payload(bytes, k)
+                .map_err(|e| errors::AuthenticationError::new_err(e.to_string()))?;
+            (Cow::Owned(decrypted), is_comp)
+        } else {
+            if key.is_some() {
+                return Err(errors::AuthenticationError::new_err(
+                    "Decryption key was provided, but the payload is not an encrypted B-FAST payload.",
+                ));
+            }
+            (Cow::Borrowed(bytes), decompress)
+        };
+
+        let decompressed_data: Arc<Vec<u8>> = if need_decompress {
+            if actual_data.len() < 2 {
                 return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
                     "Buffer too small for B-FAST payload",
                 ));
             }
-            if &bytes[0..2] == b"BF" {
-                Arc::new(bytes.to_vec())
+            if &actual_data[0..2] == b"BF" {
+                Arc::new(actual_data.into_owned())
             } else {
-                if bytes.len() < 4 {
+                if actual_data.len() < 4 {
                     return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
                         "Buffer too small for compressed B-FAST data",
                     ));
                 }
                 let uncompressed_size =
-                    u32::from_le_bytes(bytes[0..4].try_into().unwrap()) as usize;
+                    u32::from_le_bytes(actual_data[0..4].try_into().unwrap()) as usize;
                 let mut buf = vec![0u8; uncompressed_size];
-                if lz4_flex::decompress_into(&bytes[4..], &mut buf).is_ok() {
+                if lz4_flex::decompress_into(&actual_data[4..], &mut buf).is_ok() {
                     Arc::new(buf)
                 } else {
-                    let decompressed = decompress_packed(bytes)
+                    let decompressed = decompress_packed(&actual_data)
                         .map_err(pyo3::exceptions::PyValueError::new_err)?;
                     Arc::new(decompressed.into_owned())
                 }
             }
         } else {
-            Arc::new(bytes.to_vec())
+            Arc::new(actual_data.into_owned())
         };
 
         if decompressed_data.len() < 6 {
@@ -3150,6 +3238,12 @@ impl BFast {
     }
 }
 
+#[pyfunction]
+fn generate_key(py: Python) -> PyResult<PyObject> {
+    let key = crypto::generate_key();
+    Ok(PyBytes::new(py, &key).unbind().into_any())
+}
+
 #[pymodule]
 fn _b_fast(_py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
@@ -3160,9 +3254,14 @@ fn _b_fast(_py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<native::BFastNativeSender>()?;
     m.add_function(wrap_pyfunction!(native::is_native_available, m)?)?;
     m.add_function(wrap_pyfunction!(native::send_native_socket, m)?)?;
+    m.add_function(wrap_pyfunction!(generate_key, m)?)?;
     m.add(
         "BFastError",
         _py.get_type::<pyo3::exceptions::PyValueError>(),
+    )?;
+    m.add(
+        "AuthenticationError",
+        _py.get_type::<errors::AuthenticationError>(),
     )?;
     Ok(())
 }

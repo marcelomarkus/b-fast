@@ -175,3 +175,75 @@ def test_cross_language_arrow_to_bfast_table(tmp_path):
     assert result["active"] == [1, 0, 1, 0, 1]
     assert result["echartsDimensions"] == ["price", "volume"]
     assert pytest.approx(result["maxPrice"]) == 50.5
+
+
+def test_cross_language_encrypted_wire_bidirectional(tmp_path):
+    """Verify bidirectional Encrypted Wire parity: Python <-> Node.js TypeScript client."""
+    if not shutil.which("node"):
+        pytest.skip("Node.js is not available")
+    if not CLIENT_TS_DIST.exists():
+        pytest.skip(f"TypeScript client not compiled ({CLIENT_TS_DIST} missing)")
+
+    import b_fast
+
+    key = b_fast.generate_key()
+    py_data = {
+        "bank": "Federal Reserve",
+        "wire_transfer_id": "WT-887192",
+        "amount": 25000000.75,
+        "authorized": True,
+        "beneficiary": {"name": "Treasury", "routing": "011000015"},
+    }
+
+    # 1. Python encrypts -> written to file
+    py_encrypted = b_fast.encode(py_data, key=key)
+    py_enc_file = tmp_path / "py_encrypted.bin"
+    ts_enc_file = tmp_path / "ts_encrypted.bin"
+    output_json_file = tmp_path / "decoded_from_py.json"
+
+    with open(py_enc_file, "wb") as f:
+        f.write(py_encrypted)
+
+    # 2. Node.js decodes Python's ciphertext, validates, and encrypts its own response
+    node_script = f"""
+    const fs = require('fs');
+    const {{ BFastDecoder, BFastEncoder }} = require('./client-ts/dist/index.js');
+
+    const key = Buffer.from('{key.hex()}', 'hex');
+    const pyBytes = fs.readFileSync('{py_enc_file}');
+
+    // Decode ciphertext from Python
+    const decodedFromPy = BFastDecoder.decode(new Uint8Array(pyBytes), {{ key }});
+    fs.writeFileSync('{output_json_file}', JSON.stringify(decodedFromPy));
+
+    // TypeScript encrypts a response
+    const tsData = {{
+        status: 'CONFIRMED',
+        acknowledgement_id: 'ACK-990011',
+        settled_at: '2026-11-30T22:30:00Z',
+        fees: 15.50
+    }};
+    const tsEncrypted = BFastEncoder.encode(tsData, {{ compress: true, key }});
+    fs.writeFileSync('{ts_enc_file}', Buffer.from(tsEncrypted));
+    """
+
+    res = subprocess.run(
+        ["node", "-e", node_script],
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode == 0, f"Node script failed: {res.stderr}"
+
+    # Verify Node.js decrypted Python's payload accurately
+    with open(output_json_file) as f:
+        decoded_by_node = json.load(f)
+    assert decoded_by_node == py_data
+
+    # 3. Python decodes TypeScript's ciphertext
+    with open(ts_enc_file, "rb") as f:
+        ts_ciphertext = f.read()
+
+    decoded_by_py = b_fast.decode(ts_ciphertext, key=key)
+    assert decoded_by_py["status"] == "CONFIRMED"
+    assert decoded_by_py["acknowledgement_id"] == "ACK-990011"
+    assert decoded_by_py["fees"] == 15.50

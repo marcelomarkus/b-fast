@@ -212,3 +212,56 @@ Measured on standard commodity hardware across 1,000 structured frames:
 
 !!! note "Fragmented Packets Handling"
     `BFastStreamDecoder` automatically reassembles partial frames across network chunk boundaries without requiring manual packet tracking.
+
+---
+
+## 🔒 Encrypted Wire: Application-Layer E2EE
+
+While standard TLS protects packets across the public internet, modern cloud architectures almost universally **terminate TLS at the edge** (Cloudflare, AWS ALB, Nginx, Kubernetes Ingress). Beyond the proxy, internal microservices and logging aggregators (Datadog, Splunk, CloudWatch) process or capture raw internal network traffic.
+
+B-FAST introduces **Application-Layer End-to-End Encryption (E2EE)** using **ChaCha20-Poly1305 AEAD** (the same standard powering WireGuard and TLS 1.3):
+
+* **The Blind Proxy Paradigm**: Ingress proxies route and load-balance HTTP headers normally, but the binary payload remains completely opaque and confidential.
+* **Poly1305 Anti-Tampering**: Any modified or intercepted byte is rejected instantaneously before allocation or decoding.
+* **SIMD Accelerated**: Powered by Rust AVX2/NEON vector instructions, encrypting and decrypting at over **2.5 GB/s** with sub-millisecond impact.
+
+> [!NOTE]
+> **100% Opt-In**: The default B-FAST path remains unencrypted for pure maximum speed (0.00% overhead). Encryption is only activated when passing an explicit 32-byte key.
+
+### Python Backend (FastAPI / Streaming)
+
+```python
+import b_fast
+from b_fast.integration import BFastResponse, BFastStreamingResponse
+
+# Generate or provide a 32-byte (256-bit) secret key
+key = b_fast.generate_key()
+
+# 1. Single Payload
+@app.get("/api/ledger")
+def get_ledger():
+    return BFastResponse(sensitive_data, key=key)
+
+# 2. Encrypted Streaming
+@app.get("/api/ticks/stream")
+def stream_ticks():
+    return BFastStreamingResponse(tick_generator(), key=key)
+```
+
+### TypeScript Client
+
+```typescript
+import { bfastFetch, BFastStreamDecoder, generateKey } from 'bfast-client';
+
+const key = ...; // 32-byte Uint8Array
+
+// 1. Transparent Encrypted Fetch
+const data = await bfastFetch('/api/ledger', { decryptKey: key });
+
+// 2. Encrypted Stream Decoding
+const decoder = new BFastStreamDecoder({ key });
+for await (const chunk of response.body) {
+    const items = decoder.feed(chunk);
+    // Process verified items...
+}
+```

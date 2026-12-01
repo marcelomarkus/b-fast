@@ -1,5 +1,25 @@
 import * as lz4 from 'lz4js';
 import { initWasmLz4Sync, base64ToUint8Array } from './wasm';
+import {
+    AuthenticationError,
+    decryptFramePayload,
+    decryptPayload,
+    encryptFramePayload,
+    encryptPayload,
+    FRAME_ENCRYPTED,
+    isEncryptedPayload,
+} from './crypto';
+
+export {
+    AuthenticationError,
+    generateKey,
+    encryptPayload,
+    decryptPayload,
+    isEncryptedPayload,
+    encryptFramePayload,
+    decryptFramePayload,
+    FRAME_ENCRYPTED,
+} from './crypto';
 
 const UTF8_DECODER = new TextDecoder();
 
@@ -330,6 +350,7 @@ export interface DecodeOptions<T = any> {
     isCompressed?: boolean;
     typedArrays?: boolean;
     schema?: SchemaValidator<T>;
+    key?: Uint8Array | ArrayBuffer;
 }
 
 export class BFastDecoder {
@@ -392,6 +413,7 @@ export class BFastDecoder {
         let isCompressed: boolean | undefined;
         let typedArrays = false;
         let schema: SchemaValidator<T> | undefined;
+        let key: Uint8Array | undefined;
 
         if (typeof optionsOrCompressed === 'boolean') {
             isCompressed = optionsOrCompressed;
@@ -399,9 +421,30 @@ export class BFastDecoder {
             isCompressed = optionsOrCompressed.isCompressed;
             typedArrays = !!optionsOrCompressed.typedArrays;
             schema = optionsOrCompressed.schema;
+            if (optionsOrCompressed.key) {
+                key =
+                    optionsOrCompressed.key instanceof Uint8Array
+                        ? optionsOrCompressed.key
+                        : new Uint8Array(optionsOrCompressed.key);
+            }
         }
 
         let data = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
+
+        if (isEncryptedPayload(data)) {
+            if (!key) {
+                throw new AuthenticationError(
+                    'Payload is encrypted. A 32-byte key must be provided.'
+                );
+            }
+            const decrypted = decryptPayload(data, key);
+            data = decrypted.plaintext;
+            isCompressed = decrypted.isCompressed;
+        } else if (key) {
+            throw new AuthenticationError(
+                'Decryption key was provided, but the payload is not an encrypted B-FAST payload.'
+            );
+        }
 
         // Auto-initialize WebAssembly on first decode if not already attempted
         ensureWasmAutoInit();
@@ -613,6 +656,7 @@ export interface StreamDecodeOptions<T = any> {
     expectHandshake?: boolean;
     typedArrays?: boolean;
     schema?: SchemaValidator<T>;
+    key?: Uint8Array | ArrayBuffer;
 }
 
 export class BFastStreamDecoder<T = any> {
@@ -624,6 +668,7 @@ export class BFastStreamDecoder<T = any> {
     private expectHandshake?: boolean;
     private typedArrays: boolean;
     private schema?: SchemaValidator<T>;
+    private key?: Uint8Array;
     private _isEos: boolean = false;
 
     constructor(
@@ -645,6 +690,12 @@ export class BFastStreamDecoder<T = any> {
             this._handshakeReceived = optionsOrMaxFrameSize.expectHandshake === false;
             this.typedArrays = !!optionsOrMaxFrameSize.typedArrays;
             this.schema = optionsOrMaxFrameSize.schema;
+            if (optionsOrMaxFrameSize.key) {
+                this.key =
+                    optionsOrMaxFrameSize.key instanceof Uint8Array
+                        ? optionsOrMaxFrameSize.key
+                        : new Uint8Array(optionsOrMaxFrameSize.key);
+            }
         } else {
             this.maxFrameSize = DEFAULT_MAX_FRAME_SIZE;
             this.expectHandshake = expectHandshake;
@@ -772,6 +823,20 @@ export class BFastStreamDecoder<T = any> {
                     schema: this.schema as any,
                 });
                 results.push(decoded);
+            } else if (frameType === FRAME_ENCRYPTED) {
+                if (!this.key) {
+                    throw new AuthenticationError(
+                        'Received encrypted streaming frame, but no decryption key was configured on BFastStreamDecoder'
+                    );
+                }
+                const decryptedFrame = decryptFramePayload(frameBytes, this.key, flags);
+                const isCompressed = (flags & 0x01) !== 0;
+                const decoded = BFastDecoder.decode<T>(decryptedFrame, {
+                    isCompressed,
+                    typedArrays: this.typedArrays,
+                    schema: this.schema as any,
+                });
+                results.push(decoded);
             } else if (frameType === FRAME_DICT_DELTA) {
                 // Reserved for dictionary delta updates
             } else {
@@ -806,6 +871,7 @@ function compressLz4Payload(uncompressed: Uint8Array): Uint8Array {
 
 export interface EncodeOptions {
     compress?: boolean;
+    key?: Uint8Array | ArrayBuffer;
 }
 
 export class BFastEncoder {
@@ -981,11 +1047,13 @@ export class BFastEncoder {
 
         uncompressedBuf.set(payloadBytes, hOffset);
 
-        if (options?.compress) {
-            return compressLz4Payload(uncompressedBuf);
+        const finalPayload = options?.compress ? compressLz4Payload(uncompressedBuf) : uncompressedBuf;
+        if (options?.key) {
+            const keyBytes =
+                options.key instanceof Uint8Array ? options.key : new Uint8Array(options.key);
+            return encryptPayload(finalPayload, keyBytes, !!options?.compress);
         }
-
-        return uncompressedBuf;
+        return finalPayload;
     }
 }
 
@@ -1002,11 +1070,41 @@ export class BFastStreamEncoder {
      * Encode a frame for streaming. Accepts either raw B-FAST binary bytes (Uint8Array)
      * or any JavaScript object, which will be serialized on the fly.
      */
-    static encodeFrame(objOrBytes: any, compress: boolean = false): Uint8Array {
+    static encodeFrame(
+        objOrBytes: any,
+        optionsOrCompress?: boolean | { compress?: boolean; key?: Uint8Array | ArrayBuffer }
+    ): Uint8Array {
+        let compress = false;
+        let key: Uint8Array | undefined;
+        if (typeof optionsOrCompress === 'boolean') {
+            compress = optionsOrCompress;
+        } else if (optionsOrCompress) {
+            compress = !!optionsOrCompress.compress;
+            if (optionsOrCompress.key) {
+                key =
+                    optionsOrCompress.key instanceof Uint8Array
+                        ? optionsOrCompress.key
+                        : new Uint8Array(optionsOrCompress.key);
+            }
+        }
+
         const packetData =
             objOrBytes instanceof Uint8Array
                 ? objOrBytes
                 : BFastEncoder.encode(objOrBytes, { compress });
+
+        if (key) {
+            const isCompressed =
+                packetData.length >= 2 && packetData[0] === 0x42 && packetData[1] === 0x46 ? 0 : 1;
+            const encryptedFrame = encryptFramePayload(packetData, key, isCompressed === 1);
+            const frame = new Uint8Array(6 + encryptedFrame.length);
+            const view = new DataView(frame.buffer, frame.byteOffset, frame.byteLength);
+            view.setUint32(0, encryptedFrame.length, true);
+            frame[4] = FRAME_ENCRYPTED;
+            frame[5] = isCompressed;
+            frame.set(encryptedFrame, 6);
+            return frame;
+        }
 
         const isCompressed =
             packetData.length >= 2 && packetData[0] === 0x42 && packetData[1] === 0x46 ? 0 : 1;
@@ -1025,6 +1123,8 @@ export interface BFastFetchOptions<T = any> extends Omit<RequestInit, 'body'> {
     compress?: boolean;
     typedArrays?: boolean;
     schema?: SchemaValidator<T>;
+    decryptKey?: Uint8Array | ArrayBuffer;
+    encryptKey?: Uint8Array | ArrayBuffer;
 }
 
 /**
@@ -1053,7 +1153,10 @@ export async function bfastFetch<T = any>(
         ) {
             body = init.body as BodyInit;
         } else {
-            body = BFastEncoder.encode(init.body, { compress: init.compress }) as unknown as BodyInit;
+            body = BFastEncoder.encode(init.body, {
+                compress: init.compress,
+                key: init.encryptKey,
+            }) as unknown as BodyInit;
             if (!headers.has('Content-Type')) {
                 headers.set('Content-Type', 'application/x-bfast');
             }
@@ -1074,6 +1177,7 @@ export async function bfastFetch<T = any>(
     return BFastDecoder.decode<T>(buffer, {
         typedArrays: init?.typedArrays,
         schema: init?.schema,
+        key: init?.decryptKey,
     });
 }
 
