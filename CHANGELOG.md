@@ -2,6 +2,16 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.15.0] - 2026-12-01
+
+### 🚀 Features & Enhancements
+- **Zero-Config Automatic E2EE (`encrypt="auto"`)**: Automatic ephemeral session negotiation enabling 1-line application-layer end-to-end encryption (`app.add_middleware(BFastMiddleware, encrypt="auto")` + `import 'bfast-client/auto'`) with zero manual key distribution and automatic session resumption.
+- **Framework-Agnostic Session Negotiator (`BFastSessionManager`)**: Native Rust session manager and `resolve_encryption_context()` helper supporting both `encrypt="auto"` and static or per-request `key=callable(req)` across any Python web framework.
+- **Bidirectional Encrypted Request Bodies**: Transparent decoding and decryption of incoming `application/x-bfast` request bodies (`POST`/`PUT`/`PATCH`) in `BFastMiddleware` and `BFastDjangoMiddleware` directly into standard Pydantic/JSON handlers.
+- **Django & Django Ninja Full Parity (`BFastDjangoMiddleware`)**: Added native Django middleware alongside `encrypt="auto"` and `key` support in `BFastRenderer`, `BFastHttpResponse`, and `BFastStreamingHttpResponse`.
+- **Encrypted DataFrames, Sockets & MCP**: Extended `key` support to `encode_dataframe` / `decode_dataframe` (including the zero-copy Arrow C Data Interface path), `BFastSocketStreamer` / `BFastNativeSender`, `encode_mcp_resource` / `decode_mcp_resource`, `FastMCPBFast`, `@bfast_tool`, and `@bfast_resource`.
+- **Universal TypeScript Ecosystem Support (`bfast-client`)**: Added Auto-E2EE and `key` support across `bfast-client/auto` (`configureBFastAuto`), `bfastFetch`, new `bfastStreamFetch`, off-main-thread Web Workers (`bfastFetchWorker`, `decodeInWorker`), and WebGL columnar tables (`BFastTable.from(buffer, { key })`, `BFastTable.fetch`).
+
 ## [1.14.0] - 2026-11-30
 
 ### 🚀 Features & Enhancements
