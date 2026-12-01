@@ -10,12 +10,20 @@ from ._b_fast import (
     BFastError,
     BFastLazyView,
     BFastNativeSender,
+    BFastSessionManager,
+    derive_shared_key,
     generate_key,
+    generate_keypair,
     is_native_available,
     send_native_socket,
 )
 from .data import decode_dataframe, encode_dataframe
-from .django import BFastHttpResponse, BFastRenderer, BFastStreamingHttpResponse
+from .django import (
+    BFastDjangoMiddleware,
+    BFastHttpResponse,
+    BFastRenderer,
+    BFastStreamingHttpResponse,
+)
 from .fastapi import BFastMiddleware, is_bfast_requested
 from .fastmcp import (
     FastMCPBFast,
@@ -30,6 +38,11 @@ from .mcp import (
     stream_mcp_async_tool_results,
     stream_mcp_tool_results,
     wrap_mcp_tool_output,
+)
+from .session import (
+    get_default_session_manager,
+    resolve_encryption_context,
+    resolve_request_decryption_key,
 )
 from .streaming import BFastSocketStreamer, BFastStreamDecoder, BFastStreamEncoder
 
@@ -87,7 +100,13 @@ __all__ = [
     "BFast",
     "BFastError",
     "BFastLazyView",
+    "BFastSessionManager",
     "generate_key",
+    "generate_keypair",
+    "derive_shared_key",
+    "get_default_session_manager",
+    "resolve_encryption_context",
+    "resolve_request_decryption_key",
     "encode",
     "decode",
     "decode_lazy",
@@ -95,6 +114,7 @@ __all__ = [
     "BFastStreamingResponse",
     "BFastMiddleware",
     "is_bfast_requested",
+    "BFastDjangoMiddleware",
     "BFastRenderer",
     "BFastHttpResponse",
     "BFastStreamingHttpResponse",

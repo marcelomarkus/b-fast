@@ -281,12 +281,13 @@ impl BFast {
         Self::create_pybytes_fast(obj.py(), slice)
     }
 
-    #[pyo3(signature = (obj, orient = "records", compress = true))]
+    #[pyo3(signature = (obj, orient = "records", compress = true, key = None))]
     pub fn encode_arrow_stream(
         &mut self,
         obj: &Bound<'_, PyAny>,
         orient: &str,
         compress: bool,
+        key: Option<&[u8]>,
     ) -> PyResult<Option<PyObject>> {
         self.work_buffer.clear();
         self.payload_buffer.clear();
@@ -311,6 +312,11 @@ impl BFast {
         } else {
             &self.work_buffer
         };
+        if let Some(k) = key {
+            let encrypted = crypto::encrypt_payload(slice, k, self.last_was_compressed)
+                .map_err(|e| errors::AuthenticationError::new_err(e.to_string()))?;
+            return Ok(Some(Self::create_pybytes_fast(obj.py(), &encrypted)?));
+        }
         let pybytes = Self::create_pybytes_fast(obj.py(), slice)?;
         Ok(Some(pybytes))
     }
@@ -3244,6 +3250,28 @@ fn generate_key(py: Python) -> PyResult<PyObject> {
     Ok(PyBytes::new(py, &key).unbind().into_any())
 }
 
+#[pyfunction]
+fn generate_keypair(py: Python) -> PyResult<(PyObject, PyObject)> {
+    let (sk, pk) = crypto::generate_keypair_raw();
+    Ok((
+        PyBytes::new(py, &sk).unbind().into_any(),
+        PyBytes::new(py, &pk).unbind().into_any(),
+    ))
+}
+
+#[pyfunction]
+#[pyo3(signature = (private_key, peer_public_key, is_initiator = true))]
+fn derive_shared_key(
+    py: Python,
+    private_key: &[u8],
+    peer_public_key: &[u8],
+    is_initiator: bool,
+) -> PyResult<PyObject> {
+    let key = crypto::derive_shared_key_raw(private_key, peer_public_key, is_initiator)
+        .map_err(|e| errors::AuthenticationError::new_err(e.to_string()))?;
+    Ok(PyBytes::new(py, &key).unbind().into_any())
+}
+
 #[pymodule]
 fn _b_fast(_py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
@@ -3252,9 +3280,12 @@ fn _b_fast(_py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<streaming::BFastStreamDecoder>()?;
     m.add_class::<streaming::BFastStreamEncoder>()?;
     m.add_class::<native::BFastNativeSender>()?;
+    m.add_class::<crypto::BFastSessionManager>()?;
     m.add_function(wrap_pyfunction!(native::is_native_available, m)?)?;
     m.add_function(wrap_pyfunction!(native::send_native_socket, m)?)?;
     m.add_function(wrap_pyfunction!(generate_key, m)?)?;
+    m.add_function(wrap_pyfunction!(generate_keypair, m)?)?;
+    m.add_function(wrap_pyfunction!(derive_shared_key, m)?)?;
     m.add(
         "BFastError",
         _py.get_type::<pyo3::exceptions::PyValueError>(),

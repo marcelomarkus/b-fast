@@ -247,3 +247,122 @@ def test_cross_language_encrypted_wire_bidirectional(tmp_path):
     assert decoded_by_py["status"] == "CONFIRMED"
     assert decoded_by_py["acknowledgement_id"] == "ACK-990011"
     assert decoded_by_py["fees"] == 15.50
+
+
+def test_cross_language_auto_e2ee_0rtt_arrow_table_and_stream(tmp_path):
+    """End-to-end 0-RTT Auto-E2EE handshake between TypeScript client and Rust/Python session manager,
+    decrypting Arrow C-ABI DataFrames directly into BFastTable TypedArrays and streaming frames.
+    """
+    if not shutil.which("node"):
+        pytest.skip("Node.js is not available")
+    if not CLIENT_TS_DIST.exists():
+        pytest.skip(f"TypeScript client not compiled ({CLIENT_TS_DIST} missing)")
+
+    pl = pytest.importorskip("polars")
+    import b_fast
+
+    init_json = tmp_path / "client_init.json"
+    resp_meta_json = tmp_path / "server_meta.json"
+    enc_table_bin = tmp_path / "enc_arrow_table.bin"
+    enc_stream_bin = tmp_path / "enc_stream.bin"
+    result_json = tmp_path / "final_result.json"
+
+    # Step 1: Node.js generates 0-RTT ephemeral client keypair via BFastClientSessionManager
+    step1_node = f"""
+    const fs = require('fs');
+    const {{ generateKeyPair }} = require('./client-ts/dist/index.js');
+    const {{ base64UrlEncode }} = require('./client-ts/dist/crypto.js');
+
+    const kp = generateKeyPair();
+    fs.writeFileSync('{init_json}', JSON.stringify({{
+        privHex: Buffer.from(kp.privateKey).toString('hex'),
+        pubB64: base64UrlEncode(kp.publicKey),
+    }}));
+    """
+    r1 = subprocess.run(["node", "-e", step1_node], capture_output=True, text=True)
+    assert r1.returncode == 0, f"Node step1 failed: {r1.stderr}"
+
+    client_init = json.loads(init_json.read_text())
+
+    # Step 2: Python BFastSessionManager negotiates 0-RTT session, encrypts Arrow DataFrame & Stream
+    mgr = b_fast.BFastSessionManager()
+    negotiated = mgr.negotiate(client_init["pubB64"], None)
+    assert negotiated is not None
+    server_key, server_pub_b64, session_id = negotiated
+
+    df = pl.DataFrame(
+        {
+            "id": [1, 2, 3],
+            "price": [105.5, 210.25, 315.75],
+            "symbol": ["AAPL", "NVDA", "MSFT"],
+        }
+    )
+    enc_df_bytes = b_fast.encode_dataframe(
+        df, orient="records", compress=True, key=server_key
+    )
+    enc_table_bin.write_bytes(enc_df_bytes)
+
+    stream_enc = b_fast.BFastStreamEncoder(key=server_key)
+    stream_bytes = b"".join(
+        stream_enc.encode_stream([{"tick": 1, "v": 10}, {"tick": 2, "v": 20}])
+    )
+    enc_stream_bin.write_bytes(stream_bytes)
+
+    resp_meta_json.write_text(
+        json.dumps({"serverPubB64": server_pub_b64, "sessionId": session_id})
+    )
+
+    # Step 3: Node.js derives identical session key and decodes into BFastTable + Worker + StreamDecoder
+    step3_node = f"""
+    const fs = require('fs');
+    const {{
+        BFastTable,
+        BFastStreamDecoder,
+        deriveSharedKey,
+    }} = require('./client-ts/dist/index.js');
+    const {{ base64UrlDecode }} = require('./client-ts/dist/crypto.js');
+    const {{ decodeInWorker, terminateSharedWorkerPool }} = require('./client-ts/dist/worker.js');
+
+    (async () => {{
+        const init = JSON.parse(fs.readFileSync('{init_json}', 'utf8'));
+        const meta = JSON.parse(fs.readFileSync('{resp_meta_json}', 'utf8'));
+        const clientPriv = Uint8Array.from(Buffer.from(init.privHex, 'hex'));
+        const serverPub = base64UrlDecode(meta.serverPubB64);
+
+        const clientKey = deriveSharedKey(clientPriv, serverPub, true);
+
+        const tableBytes = new Uint8Array(fs.readFileSync('{enc_table_bin}'));
+        const table = BFastTable.from(tableBytes, {{ key: clientKey }});
+        const prices = Array.from(table.getFloat64Array('price'));
+        const rowCount = table.rowCount;
+        table.free();
+
+        const workerRows = await decodeInWorker(
+            new Uint8Array(fs.readFileSync('{enc_table_bin}')),
+            {{ key: clientKey }}
+        );
+
+        const sDec = new BFastStreamDecoder({{ key: clientKey }});
+        const streamItems = sDec.feed(new Uint8Array(fs.readFileSync('{enc_stream_bin}')));
+
+        terminateSharedWorkerPool();
+        fs.writeFileSync('{result_json}', JSON.stringify({{
+            rowCount,
+            prices,
+            workerRows,
+            streamItems,
+        }}));
+    }})().catch(err => {{
+        console.error(err);
+        process.exit(1);
+    }});
+    """
+    r3 = subprocess.run(["node", "-e", step3_node], capture_output=True, text=True)
+    assert r3.returncode == 0, f"Node step3 failed: {r3.stderr}"
+
+    final_res = json.loads(result_json.read_text())
+    assert final_res["rowCount"] == 3
+    assert final_res["prices"] == [105.5, 210.25, 315.75]
+    assert len(final_res["workerRows"]) == 3
+    assert final_res["workerRows"][1]["symbol"] == "NVDA"
+    assert final_res["streamItems"] == [{"tick": 1, "v": 10}, {"tick": 2, "v": 20}]

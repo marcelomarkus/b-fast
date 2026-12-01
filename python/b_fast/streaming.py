@@ -251,9 +251,11 @@ class BFastSocketStreamer:
         native: bool = True,
         max_in_flight: int = 128,
         buffer_size: int = 65536,
+        key: bytes | None = None,
     ) -> None:
         self._sock = sock
         self._compress = compress
+        self._key = key
         self._fileno: int | None = None
         self._raw_sock: socket.socket | None = None
 
@@ -284,13 +286,15 @@ class BFastSocketStreamer:
         if native and is_native_available():
             try:
                 self._sender = _RustBFastNativeSender(
-                    max_in_flight=max_in_flight, buffer_size=buffer_size
+                    max_in_flight=max_in_flight,
+                    buffer_size=buffer_size,
+                    key=key,
                 )
             except Exception:
                 self._sender = None
 
         if self._sender is None:
-            self._fallback_encoder = BFastStreamEncoder()
+            self._fallback_encoder = BFastStreamEncoder(key=key)
 
         if self._raw_sock is not None:
             try:

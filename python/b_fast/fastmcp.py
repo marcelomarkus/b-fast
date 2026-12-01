@@ -1,7 +1,7 @@
 """B-FAST FastMCP (Model Context Protocol) Integration.
 
-Provides ultra-fast binary serialization, compressed blob resources, and streaming
-for FastMCP and MCPServer tools and resources.
+Provides ultra-fast binary serialization, compressed blob resources, streaming,
+and optional E2EE for FastMCP and MCPServer tools and resources.
 """
 
 from __future__ import annotations
@@ -81,22 +81,11 @@ def encode_mcp_resource(
     compress: bool = True,
     include_summary: bool = True,
     summary_text: str | None = None,
+    key: bytes | None = None,
 ) -> list[TextContent | EmbeddedResource]:
-    """Encode Python data into a B-FAST binary MCP EmbeddedResource.
-
-    Args:
-        data: Any Python object, list, dict, Pydantic model, or NumPy array.
-        uri: URI identifier for the MCP resource (defaults to "bfast://data/output").
-        compress: Whether to apply LZ4 compression (default True).
-        include_summary: Whether to include a TextContent item summarizing the payload.
-        summary_text: Optional custom summary text. If not provided, an informative summary
-                      with byte size and record count is generated.
-
-    Returns:
-        A list containing [TextContent, EmbeddedResource] (or [EmbeddedResource] if include_summary is False).
-    """
+    """Encode Python data into a B-FAST binary MCP EmbeddedResource."""
     encoder = BFast()
-    raw_bytes = encoder.encode_packed(data, compress=compress)
+    raw_bytes = encoder.encode_packed(data, compress=compress, key=key)
     if isinstance(raw_bytes, list):
         raw_bytes = bytes(raw_bytes)
 
@@ -121,9 +110,10 @@ def encode_mcp_resource(
                 count_desc = f" ({len(data)} items)"
             except Exception:
                 pass
-        compression_desc = "compressed with LZ4" if compress else "uncompressed"
+        compression_desc = "compressed" if compress else "uncompressed"
+        enc_desc = ", encrypted" if key is not None else ""
         summary_text = (
-            f"[B-FAST binary payload{count_desc}: {len(raw_bytes)} bytes ({compression_desc}) "
+            f"[B-FAST binary payload{count_desc}: {len(raw_bytes)} bytes ({compression_desc}{enc_desc}) "
             f"available in embedded resource '{uri}']"
         )
 
@@ -134,42 +124,27 @@ def encode_mcp_resource(
     return [text_item, resource_item]
 
 
-def decode_mcp_resource(resource_or_result: Any) -> Any:
-    """Decode a B-FAST payload from an MCP tool result, EmbeddedResource, or BlobResourceContents.
-
-    Args:
-        resource_or_result: Any of:
-            - CallToolResult / ToolResult containing .content
-            - list of MCP Content items
-            - EmbeddedResource
-            - BlobResourceContents
-            - ResourceContent (from read_resource)
-            - base64 encoded string
-            - raw bytes
-
-    Returns:
-        The decoded Python object (dict, list, NumPy array, etc.).
-    """
+def decode_mcp_resource(
+    resource_or_result: Any,
+    key: bytes | None = None,
+) -> Any:
+    """Decode a B-FAST payload from an MCP tool result, EmbeddedResource, or BlobResourceContents."""
     encoder = BFast()
 
-    # 1. Direct bytes
     if isinstance(resource_or_result, (bytes, bytearray)):
-        return encoder.decode_packed(bytes(resource_or_result))
+        return encoder.decode_packed(bytes(resource_or_result), key=key)
 
-    # 2. String (base64)
     if isinstance(resource_or_result, str):
         raw = base64.b64decode(resource_or_result)
-        return encoder.decode_packed(raw)
+        return encoder.decode_packed(raw, key=key)
 
-    # 3. ToolResult / CallToolResult with .content attribute
     content_list = getattr(resource_or_result, "content", None)
     if content_list is None and hasattr(resource_or_result, "contents"):
         content_list = resource_or_result.contents
 
     if content_list is not None:
-        return decode_mcp_resource(content_list)
+        return decode_mcp_resource(content_list, key=key)
 
-    # 4. List of content items
     if isinstance(resource_or_result, (list, tuple)):
         for item in resource_or_result:
             if hasattr(item, "resource"):
@@ -184,37 +159,34 @@ def decode_mcp_resource(resource_or_result: Any) -> Any:
                     blob_data = getattr(res, "blob", None)
                     if blob_data:
                         raw = base64.b64decode(blob_data)
-                        return encoder.decode_packed(raw)
+                        return encoder.decode_packed(raw, key=key)
             elif hasattr(item, "content"):
                 raw = item.content
                 if isinstance(raw, (bytes, bytearray)):
-                    return encoder.decode_packed(bytes(raw))
+                    return encoder.decode_packed(bytes(raw), key=key)
                 elif isinstance(raw, str):
                     try:
                         raw_bytes = base64.b64decode(raw)
-                        return encoder.decode_packed(raw_bytes)
+                        return encoder.decode_packed(raw_bytes, key=key)
                     except Exception:
                         pass
 
-        # Fallback: check first item with resource.blob
         for item in resource_or_result:
             if hasattr(item, "resource") and hasattr(item.resource, "blob"):
                 raw = base64.b64decode(item.resource.blob)
-                return encoder.decode_packed(raw)
+                return encoder.decode_packed(raw, key=key)
 
         raise BFastError("No B-FAST resource found in MCP content list")
 
-    # 5. EmbeddedResource
     if hasattr(resource_or_result, "resource"):
         blob_data = getattr(resource_or_result.resource, "blob", None)
         if blob_data:
             raw = base64.b64decode(blob_data)
-            return encoder.decode_packed(raw)
+            return encoder.decode_packed(raw, key=key)
 
-    # 6. BlobResourceContents
     if hasattr(resource_or_result, "blob"):
         raw = base64.b64decode(resource_or_result.blob)
-        return encoder.decode_packed(raw)
+        return encoder.decode_packed(raw, key=key)
 
     raise BFastError(
         f"Unsupported MCP resource type for B-FAST decoding: {type(resource_or_result)}"
@@ -230,21 +202,9 @@ def bfast_tool(
     uri: str | None = None,
     name: str | None = None,
     description: str | None = None,
+    key: bytes | None = None,
 ) -> Any:
-    """Decorator to transform tool output into high-performance B-FAST binary MCP EmbeddedResource.
-
-    Can be used in two ways:
-    1. Direct decorator on function:
-        @mcp.tool()
-        @bfast_tool(compress=True)
-        def my_tool(x: int):
-            return {"result": x}
-
-    2. Pass MCP server instance directly:
-        @bfast_tool(mcp, compress=True)
-        def my_tool(x: int):
-            return {"result": x}
-    """
+    """Decorator to transform tool output into high-performance B-FAST binary MCP EmbeddedResource."""
 
     def make_wrapper(func: Callable) -> Callable:
         resource_uri = uri or f"bfast://tool/{func.__name__}/output"
@@ -263,6 +223,7 @@ def bfast_tool(
                     compress=compress,
                     include_summary=include_summary,
                     summary_text=summary_text,
+                    key=key,
                 )
 
             wrapper = async_wrapper
@@ -279,6 +240,7 @@ def bfast_tool(
                     compress=compress,
                     include_summary=include_summary,
                     summary_text=summary_text,
+                    key=key,
                 )
 
             wrapper = sync_wrapper
@@ -288,11 +250,9 @@ def bfast_tool(
 
         return wrapper
 
-    # If called as @bfast_tool (no parens)
     if callable(mcp_or_func) and not hasattr(mcp_or_func, "tool"):
         return make_wrapper(mcp_or_func)
 
-    # If called with MCP server instance: @bfast_tool(mcp, ...)
     if mcp_or_func is not None and hasattr(mcp_or_func, "tool"):
         server = mcp_or_func
 
@@ -307,7 +267,6 @@ def bfast_tool(
 
         return server_decorator
 
-    # If called as @bfast_tool(compress=True, ...)
     def decorator(func: Callable) -> Callable:
         return make_wrapper(func)
 
@@ -321,14 +280,9 @@ def bfast_resource(
     compress: bool = True,
     name: str | None = None,
     description: str | None = None,
+    key: bytes | None = None,
 ) -> Any:
-    """Decorator to expose Python data as a B-FAST binary MCP resource.
-
-    Can be used as:
-        @bfast_resource(mcp, "bfast://users/all", compress=True)
-        def get_all_users():
-            return db.users()
-    """
+    """Decorator to expose Python data as a B-FAST binary MCP resource."""
     if hasattr(mcp_or_uri, "resource") and uri is not None:
         server = mcp_or_uri
         resource_uri = uri
@@ -341,7 +295,7 @@ def bfast_resource(
                 @functools.wraps(func)
                 async def async_res_wrapper(*args: Any, **kwargs: Any) -> bytes:
                     val = await func(*args, **kwargs)
-                    raw = encoder.encode_packed(val, compress=compress)
+                    raw = encoder.encode_packed(val, compress=compress, key=key)
                     return bytes(raw) if isinstance(raw, list) else raw
 
                 wrapped = async_res_wrapper
@@ -350,7 +304,7 @@ def bfast_resource(
                 @functools.wraps(func)
                 def sync_res_wrapper(*args: Any, **kwargs: Any) -> bytes:
                     val = func(*args, **kwargs)
-                    raw = encoder.encode_packed(val, compress=compress)
+                    raw = encoder.encode_packed(val, compress=compress, key=key)
                     return bytes(raw) if isinstance(raw, list) else raw
 
                 wrapped = sync_res_wrapper
@@ -368,7 +322,6 @@ def bfast_resource(
 
         return server_resource_decorator
 
-    # If used without server instance: @bfast_resource("bfast://...")
     resource_uri = mcp_or_uri
 
     def decorator(func: Callable) -> Callable:
@@ -379,7 +332,7 @@ def bfast_resource(
             @functools.wraps(func)
             async def async_res_wrapper(*args: Any, **kwargs: Any) -> bytes:
                 val = await func(*args, **kwargs)
-                raw = encoder.encode_packed(val, compress=compress)
+                raw = encoder.encode_packed(val, compress=compress, key=key)
                 return bytes(raw) if isinstance(raw, list) else raw
 
             wrapped = async_res_wrapper
@@ -388,7 +341,7 @@ def bfast_resource(
             @functools.wraps(func)
             def sync_res_wrapper(*args: Any, **kwargs: Any) -> bytes:
                 val = func(*args, **kwargs)
-                raw = encoder.encode_packed(val, compress=compress)
+                raw = encoder.encode_packed(val, compress=compress, key=key)
                 return bytes(raw) if isinstance(raw, list) else raw
 
             wrapped = sync_res_wrapper
@@ -404,7 +357,14 @@ def bfast_resource(
 class FastMCPBFast:
     """Wrapper / Adapter for FastMCP or MCPServer with first-class B-FAST support."""
 
-    def __init__(self, name_or_server: Any = "BFastMCPServer", **kwargs: Any):
+    def __init__(
+        self,
+        name_or_server: Any = "BFastMCPServer",
+        *,
+        key: bytes | None = None,
+        **kwargs: Any,
+    ):
+        self.key = key
         if hasattr(name_or_server, "tool") and hasattr(name_or_server, "resource"):
             self.server = name_or_server
         else:
@@ -433,6 +393,7 @@ class FastMCPBFast:
         uri: str | None = None,
         name: str | None = None,
         description: str | None = None,
+        key: bytes | None = None,
     ) -> Callable:
         """Register a tool whose return value is automatically encoded as a B-FAST binary EmbeddedResource."""
         return bfast_tool(
@@ -443,6 +404,7 @@ class FastMCPBFast:
             uri=uri,
             name=name,
             description=description,
+            key=key if key is not None else self.key,
         )
 
     def bfast_resource(
@@ -451,6 +413,7 @@ class FastMCPBFast:
         compress: bool = True,
         name: str | None = None,
         description: str | None = None,
+        key: bytes | None = None,
     ) -> Callable:
         """Register a resource whose return value is automatically encoded as B-FAST binary bytes."""
         return bfast_resource(
@@ -459,6 +422,7 @@ class FastMCPBFast:
             compress=compress,
             name=name,
             description=description,
+            key=key if key is not None else self.key,
         )
 
 

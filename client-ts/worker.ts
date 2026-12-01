@@ -1,4 +1,10 @@
-import { BFastDecoder, DecodeOptions } from './index';
+import { BFastDecoder, DecodeOptions, SchemaValidator, validateWithSchema } from './index';
+import {
+    BFastClientSessionManager,
+    defaultClientSessionManager,
+    HandshakeRequestContext,
+    isEncryptedPayload,
+} from './crypto';
 import type { WorkerDecodeRequest, WorkerDecodeResponse } from './worker-thread';
 
 export interface BFastWorkerPoolOptions {
@@ -14,6 +20,14 @@ export interface BFastWorkerPoolOptions {
      * Whether to disable workers and use main-thread fallback directly.
      */
     disableWorkers?: boolean;
+}
+
+export interface BFastWorkerFetchOptions<T = any> extends RequestInit {
+    decryptKey?: Uint8Array | ArrayBuffer;
+    encrypt?: boolean | 'auto';
+    typedArrays?: boolean;
+    schema?: SchemaValidator<T>;
+    sessionManager?: BFastClientSessionManager;
 }
 
 interface WorkerHandle {
@@ -37,9 +51,10 @@ export class BFastWorkerPool {
     }
 
     private initPool(): void {
-        const defaultSize = typeof navigator !== 'undefined' && navigator.hardwareConcurrency
-            ? Math.min(Math.max(navigator.hardwareConcurrency - 1, 1), 8)
-            : 2;
+        const defaultSize =
+            typeof navigator !== 'undefined' && navigator.hardwareConcurrency
+                ? Math.min(Math.max(navigator.hardwareConcurrency - 1, 1), 8)
+                : 2;
         const poolSize = this.options.size ?? defaultSize;
 
         for (let i = 0; i < poolSize; i++) {
@@ -133,7 +148,7 @@ export class BFastWorkerPool {
     }
 
     /**
-     * Decode a B-FAST binary payload off the main thread.
+     * Decode (and optionally decrypt) a B-FAST binary payload off the main thread.
      * Zero-copy transfers the underlying ArrayBuffer when available.
      */
     async decode<T = any>(
@@ -144,12 +159,10 @@ export class BFastWorkerPool {
             throw new Error('BFastWorkerPool is terminated');
         }
 
-        // Fallback to synchronous decode if workers unavailable
         if (this.handles.length === 0) {
             return BFastDecoder.decode<T>(buffer, options);
         }
 
-        // Pick worker with lowest pending load
         let bestHandle = this.handles[0];
         for (let i = 1; i < this.handles.length; i++) {
             if (this.handles[i].pendingCount < bestHandle.pendingCount) {
@@ -158,40 +171,45 @@ export class BFastWorkerPool {
         }
 
         const id = this.nextRequestId++;
+        const schema = options?.schema;
+        const cloneableOptions: DecodeOptions | undefined = options
+            ? {
+                  isCompressed: options.isCompressed,
+                  typedArrays: options.typedArrays,
+                  key: options.key
+                      ? options.key instanceof Uint8Array
+                          ? new Uint8Array(options.key)
+                          : new Uint8Array(options.key)
+                      : undefined,
+              }
+            : undefined;
+
         const req: WorkerDecodeRequest = {
             id,
             action: 'decode',
             buffer,
-            options,
+            options: cloneableOptions,
         };
 
-        return new Promise<T>((resolve, reject) => {
+        const decoded = await new Promise<any>((resolve, reject) => {
             bestHandle.pendingRequests.set(id, { resolve, reject });
             bestHandle.pendingCount++;
 
-            // Zero-copy transfer if buffer is ArrayBuffer or TypedArray
             const transfer: Transferable[] = [];
             if (buffer instanceof ArrayBuffer) {
                 transfer.push(buffer);
             } else if (ArrayBuffer.isView(buffer) && buffer.buffer instanceof ArrayBuffer) {
-                // If it's a view, we only transfer the buffer if caller intends 0-copy transfer
                 transfer.push(buffer.buffer);
             }
 
             try {
-                if (bestHandle.isNode) {
-                    bestHandle.worker.postMessage(req, transfer);
-                } else {
-                    bestHandle.worker.postMessage(req, transfer);
-                }
+                bestHandle.worker.postMessage(req, transfer);
             } catch (postErr) {
-                // If transfer fails (e.g. shared buffer), retry without transfer list
                 try {
                     bestHandle.worker.postMessage(req);
                 } catch (retryErr) {
                     bestHandle.pendingRequests.delete(id);
                     bestHandle.pendingCount--;
-                    // Ultimate fallback to synchronous decode
                     try {
                         const syncDecoded = BFastDecoder.decode<T>(buffer, options);
                         resolve(syncDecoded);
@@ -201,6 +219,8 @@ export class BFastWorkerPool {
                 }
             }
         });
+
+        return schema ? validateWithSchema<T>(decoded, schema) : (decoded as T);
     }
 
     /**
@@ -244,11 +264,7 @@ export function terminateSharedWorkerPool(): void {
 }
 
 /**
- * Decode B-FAST binary payload off the main thread in a Web Worker.
- *
- * @param buffer - ArrayBuffer or Uint8Array containing B-FAST data.
- * @param options - Decode options.
- * @returns Promise resolving to the decoded JavaScript object.
+ * Decode (and optionally decrypt) B-FAST binary payload off the main thread in a Web Worker.
  */
 export async function decodeInWorker<T = any>(
     buffer: ArrayBuffer | Uint8Array | any,
@@ -259,19 +275,22 @@ export async function decodeInWorker<T = any>(
 }
 
 /**
- * High-performance fetch wrapper that requests B-FAST and offloads decoding to a Web Worker.
- * Guaranteed zero main-thread blocking time for heavy datasets.
- *
- * @param input - Request URL or Request object.
- * @param init - Request options.
+ * High-performance fetch wrapper that requests B-FAST, negotiates optional Auto-E2EE,
+ * and offloads decryption + decoding to a Web Worker.
  */
 export async function bfastFetchWorker<T = any>(
     input: RequestInfo | URL,
-    init?: RequestInit
+    init?: BFastWorkerFetchOptions<T>
 ): Promise<T> {
     const headers = new Headers(init?.headers || {});
     if (!headers.has('Accept')) {
         headers.set('Accept', 'application/x-bfast, application/json, */*');
+    }
+
+    const sessionMgr = init?.sessionManager || defaultClientSessionManager;
+    let handshakeCtx: HandshakeRequestContext | undefined = undefined;
+    if (init?.encrypt !== false && !init?.decryptKey) {
+        handshakeCtx = sessionMgr.attachHandshakeHeaders(headers, input);
     }
 
     const response = await fetch(input, {
@@ -286,7 +305,19 @@ export async function bfastFetchWorker<T = any>(
     const contentType = response.headers.get('content-type') || '';
     if (contentType.includes('application/x-bfast') || contentType.includes('application/vnd.bfast')) {
         const arrayBuffer = await response.arrayBuffer();
-        return decodeInWorker<T>(arrayBuffer);
+        const probe = new Uint8Array(arrayBuffer);
+        const wasEncrypted = isEncryptedPayload(probe);
+        const resolvedKey = wasEncrypted
+            ? handshakeCtx
+                ? sessionMgr.resolveResponseKey(response, handshakeCtx, init?.decryptKey)
+                : init?.decryptKey
+            : undefined;
+
+        return decodeInWorker<T>(arrayBuffer, {
+            key: resolvedKey,
+            typedArrays: init?.typedArrays,
+            schema: init?.schema,
+        });
     }
 
     return response.json();

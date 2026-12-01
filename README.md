@@ -63,19 +63,24 @@ From the ingress proxy inward, data travels unencrypted across the company's int
 * **Multi-Tenant / Zero-Trust**: Ingress and edge infrastructure proxies blindly route raw binary bytes without possessing the cryptographic keys required to inspect, leak, or log analytical records.
 
 ```python
-# Backend (Python)
-import b_fast
+# 1. Zero-Config Auto-E2EE (FastAPI / Starlette / Django)
+app.add_middleware(BFastMiddleware, encrypt="auto")
 
+# 2. Or Explicit Key Mode (Python, DataFrames, MCP, Sockets)
 key = b_fast.generate_key()
 encrypted = b_fast.encode({"account": "ACC-992817", "balance": 1250000.75}, key=key)
 data = b_fast.decode(encrypted, key=key)
 ```
 
 ```typescript
-// Frontend (TypeScript)
-import { bfastFetch } from 'bfast-client';
+// 1. Zero-Config Frontend Auto-E2EE (1 import — existing fetch() works untouched!)
+import 'bfast-client/auto';
+const res = await fetch('/api/account');
+const account = await res.json();
 
-const account = await bfastFetch('/api/account', { decryptKey: CLIENT_KEY });
+// 2. Or Explicit Key Mode across fetch, workers, streams & WebGL tables
+import { bfastFetch } from 'bfast-client';
+const ledger = await bfastFetch('/api/ledger', { decryptKey: CLIENT_KEY });
 ```
 
 ## 📊 Benchmarks (State-of-the-Art Results)

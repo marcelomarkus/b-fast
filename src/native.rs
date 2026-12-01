@@ -455,14 +455,27 @@ pub struct BFastNativeSender {
     buffer: Vec<u8>,
     buffer_size: usize,
     cached_template: Option<crate::HomogeneousTemplate>,
+    key: Option<[u8; 32]>,
 }
 
 #[pymethods]
 impl BFastNativeSender {
     #[new]
-    #[pyo3(signature = (*, max_in_flight = 128, buffer_size = 65536))]
-    pub fn new(max_in_flight: usize, buffer_size: usize) -> PyResult<Self> {
+    #[pyo3(signature = (*, max_in_flight = 128, buffer_size = 65536, key = None))]
+    pub fn new(max_in_flight: usize, buffer_size: usize, key: Option<&[u8]>) -> PyResult<Self> {
         let _ = max_in_flight;
+        let parsed_key = match key {
+            Some(k) => {
+                let arr: [u8; 32] = k.try_into().map_err(|_| {
+                    crate::errors::AuthenticationError::new_err(format!(
+                        "Invalid key size: expected 32 bytes, got {}",
+                        k.len()
+                    ))
+                })?;
+                Some(arr)
+            }
+            None => None,
+        };
         #[cfg(target_os = "linux")]
         {
             let pipe = NativePipe::new().ok();
@@ -474,6 +487,7 @@ impl BFastNativeSender {
                 buffer: Vec::with_capacity(buffer_size + 8192),
                 buffer_size,
                 cached_template: None,
+                key: parsed_key,
             })
         }
         #[cfg(not(target_os = "linux"))]
@@ -484,6 +498,7 @@ impl BFastNativeSender {
                 buffer: Vec::with_capacity(buffer_size + 8192),
                 buffer_size,
                 cached_template: None,
+                key: parsed_key,
             })
         }
     }
@@ -550,7 +565,7 @@ impl BFastNativeSender {
         compress: bool,
         non_blocking: bool,
     ) -> PyResult<usize> {
-        if !compress {
+        if !compress && self.key.is_none() {
             if self.cached_template.is_none() {
                 self.cached_template = self.b_fast.prepare_homogeneous_template(obj);
             }
@@ -586,6 +601,49 @@ impl BFastNativeSender {
         } else {
             self.b_fast.work_buffer.len()
         };
+
+        let payload_slice = if self.b_fast.last_was_compressed {
+            &self.b_fast.compressed_buffer[..slice_len]
+        } else {
+            &self.b_fast.work_buffer[..slice_len]
+        };
+
+        if let Some(ref k) = self.key {
+            let encrypted = crate::crypto::encrypt_frame_payload(
+                payload_slice,
+                k,
+                self.b_fast.last_was_compressed,
+            )
+            .map_err(|e| crate::errors::AuthenticationError::new_err(e.to_string()))?;
+            let len = encrypted.len() as u32;
+            let header = [
+                (len & 0xFF) as u8,
+                ((len >> 8) & 0xFF) as u8,
+                ((len >> 16) & 0xFF) as u8,
+                ((len >> 24) & 0xFF) as u8,
+                crate::streaming::FRAME_ENCRYPTED,
+                is_compressed,
+            ];
+            let frame_size = 6 + encrypted.len();
+            if self.buffer_size == 0 {
+                py.detach(|| {
+                    send_iovec_pair(sock_fd, &header, &encrypted, non_blocking)
+                        .map_err(io_error_to_py_err)
+                })?;
+                return Ok(frame_size);
+            }
+            self.buffer.extend_from_slice(&header);
+            self.buffer.extend_from_slice(&encrypted);
+            if self.buffer.len() >= self.buffer_size {
+                py.detach(|| {
+                    fallback_socket_send(sock_fd, &self.buffer, non_blocking)
+                        .map_err(io_error_to_py_err)
+                })?;
+                self.buffer.clear();
+            }
+            return Ok(frame_size);
+        }
+
         let len = slice_len as u32;
 
         let header = [
@@ -596,12 +654,6 @@ impl BFastNativeSender {
             crate::streaming::FRAME_DATA,
             is_compressed,
         ];
-
-        let payload_slice = if self.b_fast.last_was_compressed {
-            &self.b_fast.compressed_buffer[..slice_len]
-        } else {
-            &self.b_fast.work_buffer[..slice_len]
-        };
 
         let frame_size = 6 + slice_len;
         if self.buffer_size == 0 {
@@ -637,6 +689,14 @@ impl BFastNativeSender {
         non_blocking: bool,
     ) -> PyResult<usize> {
         let mut total_sent = 0;
+
+        if self.key.is_some() {
+            for item in iterable.try_iter()? {
+                let item = item?;
+                total_sent += self.send_frame(py, sock_fd, &item, compress, non_blocking)?;
+            }
+            return Ok(total_sent);
+        }
 
         if unsafe { pyo3::ffi::PyList_CheckExact(iterable.as_ptr()) != 0 } {
             let list_ptr = iterable.as_ptr();

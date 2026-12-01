@@ -195,20 +195,24 @@ const eos = BFastStreamEncoder.getEosFrame();
 Today, TLS almost always terminates at edge proxies (Cloudflare, AWS ALB, Nginx). B-FAST's Encrypted Wire ensures that banking, healthcare, and analytical data remains encrypted all the way until opened in the user's browser:
 
 ```typescript
-import { bfastFetch, BFastDecoder, BFastEncoder, generateKey } from 'bfast-client';
+// 1. Zero-Config Auto-E2EE (when backend enables encrypt="auto")
+import 'bfast-client/auto';
+const res = await fetch('/api/secure-account');
+const account = await res.json(); // Automatically negotiated & decrypted!
 
-// 1. Transparent fetch decryption
-const data = await bfastFetch('/api/secure-account', {
-    decryptKey: clientKey,
-});
+// 2. Explicit key across fetch, streams, workers, and WebGL tables
+import { bfastFetch, bfastStreamFetch, BFastTable } from 'bfast-client';
+import { bfastFetchWorker } from 'bfast-client/worker';
 
-// 2. Direct manual encrypt/decrypt (for custom transports / WebSockets)
+const data = await bfastFetch('/api/secure-account', { decryptKey: clientKey });
+const workerData = await bfastFetchWorker('/api/heavy-analytics', { decryptKey: clientKey });
+const table = await BFastTable.fetch('/api/dataframe', { decryptKey: clientKey });
+
+// 3. Direct manual encrypt/decrypt (for custom transports / WebSockets)
+import { BFastDecoder, BFastEncoder, generateKey } from 'bfast-client';
 const key = generateKey();
-const encoder = new BFastEncoder();
-const encrypted = encoder.encode({ balance: 15400.50 }, { key });
-
-const decoder = new BFastDecoder();
-const decrypted = decoder.decode(encrypted, { key });
+const encrypted = BFastEncoder.encode({ balance: 15400.50 }, { key });
+const decrypted = BFastDecoder.decode(encrypted, { key });
 console.log(decrypted.balance); // 15400.50
 ```
 

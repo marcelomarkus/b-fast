@@ -2,7 +2,7 @@
 Data science extensions for B-FAST: Polars, Pandas, and PyArrow integration.
 
 Provides ultra-fast serialization and deserialization for DataFrames,
-Series, and Tables across orientations (records, columns, split).
+Series, and Tables across orientations (records, columns, split) with optional E2EE.
 """
 
 from typing import Any, Literal
@@ -14,17 +14,16 @@ def encode_dataframe(
     df: Any,
     orient: Literal["records", "columns", "split"] = "records",
     compress: bool = True,
+    key: bytes | None = None,
 ) -> bytes:
     """
     Encode a DataFrame, LazyFrame, Series, or Arrow Table to B-FAST binary format.
 
     Args:
         df: Polars DataFrame/LazyFrame/Series, Pandas DataFrame/Series, or PyArrow Table/RecordBatch.
-        orient: Layout format:
-            - 'records': List of row dicts [ {col: val, ...}, ... ]. Best for REST APIs and frontends.
-            - 'columns': Columnar dict { col: [values, ...] }. Blazing fast, minimal memory.
-            - 'split': Dict with {'columns': [...], 'data': [[...], ...]}.
-        compress: Whether to enable LZ4 compression (default True).
+        orient: Layout format ('records', 'columns', or 'split').
+        compress: Whether to enable compression (default True).
+        key: Optional 32-byte encryption key (default None).
 
     Returns:
         B-FAST binary bytes.
@@ -32,12 +31,10 @@ def encode_dataframe(
     encoder = BFast()
     type_name = type(df).__name__
 
-    # Polars LazyFrame -> collect first
     if type_name == "LazyFrame" and hasattr(df, "collect"):
         df = df.collect()
         type_name = type(df).__name__
 
-    # Arrow C Data Interface stream path
     if (
         orient in ("records", "columns")
         and hasattr(df, "__arrow_c_stream__")
@@ -45,7 +42,7 @@ def encode_dataframe(
     ):
         try:
             arrow_res = encoder.encode_arrow_stream(
-                df, orient=orient, compress=compress
+                df, orient=orient, compress=compress, key=key
             )
             if arrow_res is not None:
                 return arrow_res
@@ -53,54 +50,46 @@ def encode_dataframe(
             pass
 
     if orient == "records":
-        # Handled directly by Rust fast path
-        return encoder.encode_packed(df, compress=compress)
+        return encoder.encode_packed(df, compress=compress, key=key)
 
     elif orient == "columns":
         if hasattr(df, "to_dict"):
             try:
-                # Polars: df.to_dict(as_series=False)
                 data = df.to_dict(as_series=False)
             except TypeError:
-                # Pandas: df.to_dict(orient="list")
                 data = df.to_dict(orient="list")
         elif hasattr(df, "column_names"):
-            # PyArrow Table
             data = {col: df[col].to_pylist() for col in df.column_names}
         elif hasattr(df, "to_list"):
-            # Series
             name = getattr(df, "name", "value") or "value"
             data = {str(name): df.to_list()}
         else:
             raise ValueError(
                 f"Object of type '{type_name}' cannot be serialized to columnar orientation."
             )
-        return encoder.encode_packed(data, compress=compress)
+        return encoder.encode_packed(data, compress=compress, key=key)
 
     elif orient == "split":
         if hasattr(df, "to_dict"):
             try:
-                # Pandas: df.to_dict(orient="split")
                 split_dict = df.to_dict(orient="split")
                 data = {
                     "columns": list(split_dict["columns"]),
                     "data": split_dict["data"],
                 }
             except TypeError:
-                # Polars
                 data = {
                     "columns": list(df.columns),
                     "data": [list(row) for row in df.rows()],
                 }
         elif hasattr(df, "column_names"):
-            # PyArrow Table
             rows = [list(d.values()) for d in df.to_pylist()]
             data = {"columns": list(df.column_names), "data": rows}
         else:
             raise ValueError(
                 f"Object of type '{type_name}' cannot be serialized to split orientation."
             )
-        return encoder.encode_packed(data, compress=compress)
+        return encoder.encode_packed(data, compress=compress, key=key)
 
     else:
         raise ValueError(
@@ -111,25 +100,21 @@ def encode_dataframe(
 def decode_dataframe(
     data: bytes | bytearray | memoryview,
     engine: Literal["auto", "polars", "pandas", "arrow"] = "auto",
+    key: bytes | None = None,
 ) -> Any:
     """
     Decode B-FAST binary data into a DataFrame or Table.
 
-    Supports payloads serialized in 'records', 'columns', or 'split' format.
-
     Args:
         data: B-FAST binary bytes.
-        engine: DataFrame engine to instantiate:
-            - 'auto': Prefers Polars if installed, falls back to Pandas, else returns raw Python data.
-            - 'polars': Returns a polars.DataFrame.
-            - 'pandas': Returns a pandas.DataFrame.
-            - 'arrow': Returns a pyarrow.Table.
+        engine: DataFrame engine ('auto', 'polars', 'pandas', or 'arrow').
+        key: Optional 32-byte decryption key (default None).
 
     Returns:
         DataFrame or Table in requested engine format.
     """
     encoder = BFast()
-    raw = encoder.decode_packed(data)
+    raw = encoder.decode_packed(data, decompress=True, key=key)
 
     target_engine = engine
     if target_engine == "auto":
