@@ -26,12 +26,31 @@ class BFastStreamEncoder:
     and end-of-stream markers.
     """
 
-    def __init__(self) -> None:
-        self._encoder = _RustBFastStreamEncoder()
+    def __init__(self, key: bytes | None = None) -> None:
+        self._encoder = _RustBFastStreamEncoder(key=key)
 
-    def encode_frame(self, obj: Any, compress: bool = True) -> bytes:
+    def encode_frame(
+        self, obj: Any, compress: bool = True, key: bytes | None = None
+    ) -> bytes:
         """Encode a single object into a framed B-FAST chunk [length(4B) + type(1B) + flags(1B) + payload]."""
-        return self._encoder.encode_frame(obj, compress=compress)
+        return self._encoder.encode_frame(obj, compress=compress, key=key)
+
+    def encode_stream_chunks(
+        self,
+        iterable: Iterable[Any],
+        compress: bool = True,
+        include_handshake: bool = True,
+        include_eos: bool = True,
+        chunk_size: int = 65536,
+    ) -> list[bytes]:
+        """Encode an iterable of objects into a list of coalesced stream chunks."""
+        return self._encoder.encode_stream_chunks(
+            iterable,
+            compress=compress,
+            include_handshake=include_handshake,
+            include_eos=include_eos,
+            chunk_size=chunk_size,
+        )
 
     @classmethod
     def get_handshake(cls) -> bytes:
@@ -155,12 +174,15 @@ class BFastStreamDecoder:
         self,
         max_frame_size: int | None = None,
         expect_handshake: bool | None = None,
+        key: bytes | None = None,
     ) -> None:
         kwargs: dict[str, Any] = {}
         if max_frame_size is not None:
             kwargs["max_frame_size"] = max_frame_size
         if expect_handshake is not None:
             kwargs["expect_handshake"] = expect_handshake
+        if key is not None:
+            kwargs["key"] = key
         self._decoder = _RustBFastStreamDecoder(**kwargs)
 
     def feed(self, chunk: bytes) -> list[Any]:

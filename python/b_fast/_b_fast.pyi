@@ -74,7 +74,7 @@ class BFast:
 
     def encode_secure(self, data: Any, key: bytes, *, compress: bool = False) -> bytes:
         """
-        Encode and encrypt data using ChaCha20-Poly1305.
+        Encode and encrypt data with Encrypted Wire.
 
         Args:
             data: Any serializable Python object

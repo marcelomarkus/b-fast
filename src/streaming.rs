@@ -10,6 +10,7 @@ pub const STREAM_VERSION: u8 = 0x01;
 pub const FRAME_EOS: u8 = 0x00;
 pub const FRAME_DATA: u8 = 0x01;
 pub const FRAME_DICT_DELTA: u8 = 0x02;
+pub const FRAME_ENCRYPTED: u8 = 0x03;
 
 pub const DEFAULT_MAX_FRAME_SIZE: usize = 64 * 1024 * 1024; // 64 MB
 
@@ -22,13 +23,18 @@ pub struct BFastStreamDecoder {
     max_frame_size: usize,
     is_eos: bool,
     b_fast: BFast,
+    key: Option<Vec<u8>>,
 }
 
 #[pymethods]
 impl BFastStreamDecoder {
     #[new]
-    #[pyo3(signature = (*, max_frame_size = DEFAULT_MAX_FRAME_SIZE, expect_handshake = None))]
-    pub fn new(max_frame_size: usize, expect_handshake: Option<bool>) -> Self {
+    #[pyo3(signature = (*, max_frame_size = DEFAULT_MAX_FRAME_SIZE, expect_handshake = None, key = None))]
+    pub fn new(
+        max_frame_size: usize,
+        expect_handshake: Option<bool>,
+        key: Option<Vec<u8>>,
+    ) -> Self {
         let handshake_received = matches!(expect_handshake, Some(false));
         BFastStreamDecoder {
             buffer: Vec::with_capacity(8192),
@@ -38,6 +44,7 @@ impl BFastStreamDecoder {
             max_frame_size,
             is_eos: false,
             b_fast: BFast::new(),
+            key,
         }
     }
 
@@ -134,7 +141,23 @@ impl BFastStreamDecoder {
 
             if frame_type == FRAME_DATA {
                 let is_compressed = (flags & 0x01) != 0;
-                let decoded_obj = self.b_fast.decode_packed(py, frame_bytes, is_compressed)?;
+                let decoded_obj =
+                    self.b_fast
+                        .decode_packed(py, frame_bytes, is_compressed, None)?;
+                results.push(decoded_obj);
+            } else if frame_type == FRAME_ENCRYPTED {
+                let k = self.key.as_deref().ok_or_else(|| {
+                    crate::errors::AuthenticationError::new_err(
+                        "Received encrypted streaming frame, but no decryption key was configured on BFastStreamDecoder",
+                    )
+                })?;
+                let decrypted_frame =
+                    crate::crypto::decrypt_frame_payload(frame_bytes, k, flags)
+                        .map_err(|e| crate::errors::AuthenticationError::new_err(e.to_string()))?;
+                let is_compressed = (flags & 0x01) != 0;
+                let decoded_obj =
+                    self.b_fast
+                        .decode_packed(py, &decrypted_frame, is_compressed, None)?;
                 results.push(decoded_obj);
             } else if frame_type == FRAME_DICT_DELTA {
                 // Reserved for future progressive dictionary delta frames
@@ -180,26 +203,35 @@ impl BFastStreamDecoder {
 #[pyclass]
 pub struct BFastStreamEncoder {
     b_fast: BFast,
+    key: Option<Vec<u8>>,
 }
 
 impl Default for BFastStreamEncoder {
     fn default() -> Self {
-        Self::new()
+        Self::new(None)
     }
 }
 
 #[pymethods]
 impl BFastStreamEncoder {
     #[new]
-    pub fn new() -> Self {
+    #[pyo3(signature = (*, key = None))]
+    pub fn new(key: Option<Vec<u8>>) -> Self {
         BFastStreamEncoder {
             b_fast: BFast::new(),
+            key,
         }
     }
 
-    #[pyo3(signature = (obj, *, compress = true))]
-    pub fn encode_frame(&mut self, obj: &Bound<'_, PyAny>, compress: bool) -> PyResult<PyObject> {
-        self.b_fast.encode_frame(obj, compress)
+    #[pyo3(signature = (obj, *, compress = true, key = None))]
+    pub fn encode_frame(
+        &mut self,
+        obj: &Bound<'_, PyAny>,
+        compress: bool,
+        key: Option<&[u8]>,
+    ) -> PyResult<PyObject> {
+        let eff_key = key.or(self.key.as_deref());
+        self.b_fast.encode_frame(obj, compress, eff_key)
     }
 
     #[pyo3(signature = (iterable, *, compress = true, include_handshake = true, include_eos = true, chunk_size = 65536))]
@@ -234,27 +266,43 @@ impl BFastStreamEncoder {
                 } else {
                     0u8
                 };
-                let slice_len = if self.b_fast.last_was_compressed {
-                    self.b_fast.compressed_buffer.len()
-                } else {
-                    self.b_fast.work_buffer.len()
-                };
-                let len = slice_len as u32;
-                let header = [
-                    (len & 0xFF) as u8,
-                    ((len >> 8) & 0xFF) as u8,
-                    ((len >> 16) & 0xFF) as u8,
-                    ((len >> 24) & 0xFF) as u8,
-                    FRAME_DATA,
-                    is_comp,
-                ];
                 let payload_slice = if self.b_fast.last_was_compressed {
-                    &self.b_fast.compressed_buffer[..slice_len]
+                    &self.b_fast.compressed_buffer[..]
                 } else {
-                    &self.b_fast.work_buffer[..slice_len]
+                    &self.b_fast.work_buffer[..]
                 };
-                buffer.extend_from_slice(&header);
-                buffer.extend_from_slice(payload_slice);
+
+                if let Some(k) = self.key.as_deref() {
+                    let enc = crate::crypto::encrypt_frame_payload(
+                        payload_slice,
+                        k,
+                        self.b_fast.last_was_compressed,
+                    )
+                    .map_err(|e| crate::errors::AuthenticationError::new_err(e.to_string()))?;
+                    let len = enc.len() as u32;
+                    let header = [
+                        (len & 0xFF) as u8,
+                        ((len >> 8) & 0xFF) as u8,
+                        ((len >> 16) & 0xFF) as u8,
+                        ((len >> 24) & 0xFF) as u8,
+                        FRAME_ENCRYPTED,
+                        is_comp,
+                    ];
+                    buffer.extend_from_slice(&header);
+                    buffer.extend_from_slice(&enc);
+                } else {
+                    let len = payload_slice.len() as u32;
+                    let header = [
+                        (len & 0xFF) as u8,
+                        ((len >> 8) & 0xFF) as u8,
+                        ((len >> 16) & 0xFF) as u8,
+                        ((len >> 24) & 0xFF) as u8,
+                        FRAME_DATA,
+                        is_comp,
+                    ];
+                    buffer.extend_from_slice(&header);
+                    buffer.extend_from_slice(payload_slice);
+                }
 
                 if chunk_size > 0 && buffer.len() >= chunk_size {
                     let py_bytes = pyo3::types::PyBytes::new(py, &buffer);
@@ -271,27 +319,43 @@ impl BFastStreamEncoder {
                 } else {
                     0u8
                 };
-                let slice_len = if self.b_fast.last_was_compressed {
-                    self.b_fast.compressed_buffer.len()
-                } else {
-                    self.b_fast.work_buffer.len()
-                };
-                let len = slice_len as u32;
-                let header = [
-                    (len & 0xFF) as u8,
-                    ((len >> 8) & 0xFF) as u8,
-                    ((len >> 16) & 0xFF) as u8,
-                    ((len >> 24) & 0xFF) as u8,
-                    FRAME_DATA,
-                    is_comp,
-                ];
                 let payload_slice = if self.b_fast.last_was_compressed {
-                    &self.b_fast.compressed_buffer[..slice_len]
+                    &self.b_fast.compressed_buffer[..]
                 } else {
-                    &self.b_fast.work_buffer[..slice_len]
+                    &self.b_fast.work_buffer[..]
                 };
-                buffer.extend_from_slice(&header);
-                buffer.extend_from_slice(payload_slice);
+
+                if let Some(k) = self.key.as_deref() {
+                    let enc = crate::crypto::encrypt_frame_payload(
+                        payload_slice,
+                        k,
+                        self.b_fast.last_was_compressed,
+                    )
+                    .map_err(|e| crate::errors::AuthenticationError::new_err(e.to_string()))?;
+                    let len = enc.len() as u32;
+                    let header = [
+                        (len & 0xFF) as u8,
+                        ((len >> 8) & 0xFF) as u8,
+                        ((len >> 16) & 0xFF) as u8,
+                        ((len >> 24) & 0xFF) as u8,
+                        FRAME_ENCRYPTED,
+                        is_comp,
+                    ];
+                    buffer.extend_from_slice(&header);
+                    buffer.extend_from_slice(&enc);
+                } else {
+                    let len = payload_slice.len() as u32;
+                    let header = [
+                        (len & 0xFF) as u8,
+                        ((len >> 8) & 0xFF) as u8,
+                        ((len >> 16) & 0xFF) as u8,
+                        ((len >> 24) & 0xFF) as u8,
+                        FRAME_DATA,
+                        is_comp,
+                    ];
+                    buffer.extend_from_slice(&header);
+                    buffer.extend_from_slice(payload_slice);
+                }
 
                 if chunk_size > 0 && buffer.len() >= chunk_size {
                     let py_bytes = pyo3::types::PyBytes::new(py, &buffer);
