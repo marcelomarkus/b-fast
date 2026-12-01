@@ -34,6 +34,7 @@ O B-FAST é um protocolo de serialização binária de ultra-alta performance de
 | **Depuração no Navegador** | ✅ Texto legível nativo | ❌ Binário ilegível no DevTools | **⚡ Extensão [B-FAST Inspector](https://chromewebstore.google.com/detail/b-fast-inspector/nbjopcagmflkmgfppkeijcpbkobkgehp)** |
 | **Throughput de Streaming** | ~22.000 frames/s | Moderado | **🚀 > 3.100.000 frames/s** |
 | **Dados Científicos & NumPy** | Serialização lenta de listas | Bytes manuais opacos | **⚡ Velocidade Nativa de Arrays (14-96x)** |
+| **Criptografia Ponta a Ponta (E2EE)** | ❌ Nenhuma (Apenas Transporte) | ❌ Manual | **🔒 AEAD Nativo (32B Overhead)** |
 
 ## 🚀 Funcionalidades & Arquitetura
 
@@ -46,6 +47,14 @@ O B-FAST é um protocolo de serialização binária de ultra-alta performance de
     **2.01 ms** para 10k objetos (**4.1x mais rápido** que orjson, **6.0x vs JSON**). Até **24x mais rápido** em serialização de primitivos via fast-paths Rust.
 
     [:octicons-arrow-right-24: Ver Benchmarks](performance.md)
+
+-   __🔒 Encrypted Wire (E2EE)__
+
+    ---
+
+    Criptografia autenticada nativa a nível de aplicação (**O Paradigma do Proxy Cego**). Dados bancários e analíticos protegidos mesmo com TLS encerrado na borda.
+
+    [:octicons-arrow-right-24: Guia de Encrypted Wire](security.md)
 
 -   __🌊 Streaming em Tempo Real & MCP__
 
@@ -94,6 +103,20 @@ O B-FAST é um protocolo de serialização binária de ultra-alta performance de
 O B-FAST nasceu do reconhecimento de que aplicações modernas precisam de mais do que apenas serialização rápida — elas precisam de **serialização inteligente** que se adapta às restrições do mundo real. Após extensas otimizações, o B-FAST opera na **escala de sub-microssegundos** (**676 ns** encode / **754 ns** decode para 100 objetos), alcançando **4.1x mais velocidade** que o orjson para objetos, **5.7x mais rápido** em redes lentas e mais de **3.180.000 frames/s** em protocolo de streaming.
 
 > **Filosofia:** Acreditamos que o futuro da transferência de dados não está apenas na velocidade bruta da CPU, mas em protocolos inteligentes que minimizam a sobrecarga de rede mantendo performance de ponta. O B-FAST representa nossa contribuição para uma web mais eficiente e consciente do uso de banda.
+
+## 🛡️ O Paradigma do Proxy Cego: Criptografia Ponta a Ponta (E2EE)
+
+Hoje, toda aplicação depende de **TLS/HTTPS**. Porém, o TLS opera estritamente na camada de transporte e quase sempre é terminado na borda da infraestrutura (**Cloudflare, AWS ALB, Nginx, Kubernetes Ingress**).
+
+A partir do proxy de borda, os dados trafegam sem criptografia pela rede interna da empresa, ou ficam expostos em logs de proxies reversos e intermediários.
+
+**O B-FAST traz Criptografia Ponta a Ponta a Nível de Aplicação (Application-Layer E2EE):**
+
+* **Fintechs e Bancos**: Dados de transações e saldos que saem do Rust/Python e só podem ser abertos pelo cliente legítimo (navegador ou app mobile), mesmo se houver um MITM na rede interna da AWS/GCP.
+* **WebSockets / Redes P2P**: Transmissão segura e contínua entre nós descentralizados ou workers distribuídos sobre redes não confiáveis.
+* **Multi-tenant / Zero-Trust**: O servidor de infraestrutura e proxies apenas roteiam bytes brutos sem ter a chave criptográfica para inspecionar, registrar ou vazar os registros analíticos.
+
+[:octicons-arrow-right-24: Ver Guia de Encrypted Wire](security.md){ .md-button .md-button--primary }
 
 ## 📊 Performance
 

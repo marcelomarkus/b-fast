@@ -34,9 +34,11 @@ B-FAST is a next-generation binary serialization protocol designed to replace JS
 | **Browser DevTools** | ✅ Native readable text | ❌ Raw unreadable binary | **⚡ [B-FAST Inspector](https://chromewebstore.google.com/detail/b-fast-inspector/nbjopcagmflkmgfppkeijcpbkobkgehp) Extension** |
 | **Streaming Throughput** | ~22,000 frames/s | Moderate | **🚀 > 3,100,000 frames/s** |
 | **Scientific & NumPy Data** | Slow array serialization | Manual raw bytes | **⚡ Native Array Speed (14-96x)** |
+| **Application-Layer E2EE** | ❌ None (Transport only) | ❌ Manual encryption | **🔒 Native AEAD (32B Overhead)** |
 
 ## 🚀 Why B-FAST?
 - **Sub-Microsecond Latency:** Encodes 100 structured objects in 676 ns and decodes in 754 ns.
+- **Encrypted Wire (Application-Layer E2EE):** Native authenticated encryption (**The Blind Proxy Paradigm**) protecting banking and sensitive payloads even if TLS terminates at edge proxies.
 - **Pydantic Native:** Reads Pydantic model attributes directly from memory, skipping slow `.model_dump()` serialization.
 - **NumPy Native:** Serializes tensors and numeric arrays directly, achieving 14-96x speedup vs JSON/orjson.
 - **Parallel Compression:** Multi-thread processing for large payloads (>1MB).
@@ -47,6 +49,34 @@ B-FAST is a next-generation binary serialization protocol designed to replace JS
 B-FAST was born from the recognition that modern applications need more than just fast serialization — they need **smart serialization** that adapts to real-world constraints. After extensive optimization, B-FAST operates in the **sub-microsecond realm** (**676 ns** encode / **754 ns** decode for 100 objects), achieving **4.1x faster** than orjson for objects, **5.7x faster** on slow networks, and over **3,180,000 frames/s** in streaming protocol.
 
 > **Philosophy:** We believe that the future of data transfer lies not in raw CPU speed alone, but in intelligent protocols that minimize network overhead while maintaining excellent performance. B-FAST represents our contribution to a more efficient, bandwidth-conscious web.
+
+## 🛡️ The Blind Proxy Paradigm: Application-Layer E2EE
+
+Today, virtually every application relies on **TLS/HTTPS**. However, TLS operates strictly at the transport layer and is almost universally terminated at the infrastructure edge (**Cloudflare, AWS ALB, Nginx, Kubernetes Ingress**).
+
+From the ingress proxy inward, data travels unencrypted across the company's internal VPC network, exposing sensitive data to internal network eavesdropping, packet inspection, and reverse proxy logging.
+
+**B-FAST brings native Application-Layer End-to-End Encryption (E2EE):**
+
+* **Fintechs & Banking**: Financial transactions, balances, and ledger records emitted by Python/Rust backends can **only** be decrypted by the authorized client browser or mobile client — completely immune to internal MITM attacks on AWS/GCP VPC networks.
+* **WebSockets & P2P Networks**: Continuous, tamper-proof transmission between decentralized nodes, workers, or microservices across untrusted transit networks.
+* **Multi-Tenant / Zero-Trust**: Ingress and edge infrastructure proxies blindly route raw binary bytes without possessing the cryptographic keys required to inspect, leak, or log analytical records.
+
+```python
+# Backend (Python)
+import b_fast
+
+key = b_fast.generate_key()
+encrypted = b_fast.encode({"account": "ACC-992817", "balance": 1250000.75}, key=key)
+data = b_fast.decode(encrypted, key=key)
+```
+
+```typescript
+// Frontend (TypeScript)
+import { bfastFetch } from 'bfast-client';
+
+const account = await bfastFetch('/api/account', { decryptKey: CLIENT_KEY });
+```
 
 ## 📊 Benchmarks (State-of-the-Art Results)
 

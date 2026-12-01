@@ -12,6 +12,7 @@ nav = [
   { "Guides" = [
     { "Getting Started" = "getting_started.md" },
     { "Streaming" = "streaming.md" },
+    { "Encrypted Wire (E2EE)" = "security.md" },
     { "FastMCP & MCP" = "mcp.md" },
     { "Integrations" = "integrations.md" },
     { "Frontend (TypeScript)" = "frontend.md" },
