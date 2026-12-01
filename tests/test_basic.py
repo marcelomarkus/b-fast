@@ -117,7 +117,7 @@ def test_version():
         if match:
             assert b_fast.__version__ == match.group(1)
             return
-    assert b_fast.__version__ == "1.13.0"
+    assert b_fast.__version__ == "1.14.0"
 
 
 def test_pydantic_batch_homogeneous_encoding():
