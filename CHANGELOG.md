@@ -2,6 +2,18 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.14.0] - 2026-11-30
+
+### 🚀 Features & Enhancements
+- **Application-Layer End-to-End Encryption (Encrypted Wire / The Blind Proxy Paradigm)**: Native authenticated encryption (AEAD) implemented directly in Rust (`src/crypto.rs`) and TypeScript (`client-ts/crypto.ts`) providing true end-to-end security between backend services and client browsers/workers, immune to internal VPC MITM attacks or edge proxy inspection.
+- **Zero-Regression Fast Path**: 0.00% performance overhead on the standard unencrypted path (`key=None`), preserving raw serialization speed and zero-branch fast-paths.
+- **Minimal 32-Byte Wire Overhead**: Compact AEAD framing adding exactly 32 bytes (4-byte header + 12-byte nonce + 16-byte authentication tag) for both compressed (`0x82`) and uncompressed (`0x81`) payloads.
+- **Streaming Frame Encryption (`FRAME_ENCRYPTED = 0x03`)**: Native frame-level encryption for streaming responses and WebSockets in `BFastStreamEncoder` and `BFastStreamDecoder`.
+- **Hardware-Accelerated & Universal TypeScript Engine**: Optimized `node:crypto` engine for Node.js backends alongside a pure TypeScript fallback engine with native BigInt for browsers and Web Workers with zero external dependencies.
+- **Client & Web Framework Integration**: Transparent decryption and key support in `bfastFetch({ decryptKey, encryptKey })`, `BFastDecoder.decode({ key })`, `BFastResponse`, and `BFastStreamingResponse`.
+- **Cross-Language Validation**: Comprehensive test suite including bidirectional cross-language streaming encryption (Python ⇄ Node.js) and tamper-proofing rejection tests.
+- **Documentation**: Updated streaming documentation in English and Portuguese covering the Blind Proxy Paradigm and application-layer encryption patterns.
+
 ## [1.13.0] - 2026-11-30
 
 ### 🚀 Features & Enhancements
