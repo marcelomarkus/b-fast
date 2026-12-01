@@ -190,9 +190,7 @@ const eos = BFastStreamEncoder.getEosFrame();
 
 ## 🔒 Encrypted Wire: Application-Layer E2EE (The Blind Proxy Paradigm)
 
-`bfast-client` includes native authenticated encryption support with **zero external dependencies**:
-- **Node.js**: Hardware-accelerated via `node:crypto`.
-- **Browsers & Web Workers**: Pure TypeScript engine using native `BigInt`.
+`bfast-client` includes native authenticated encryption support across **Browsers, Web Workers, Node.js, Bun, and Deno** with **zero external dependencies**.
 
 Today, TLS almost always terminates at edge proxies (Cloudflare, AWS ALB, Nginx). B-FAST's Encrypted Wire ensures that banking, healthcare, and analytical data remains encrypted all the way until opened in the user's browser:
 
@@ -201,10 +199,10 @@ import { bfastFetch, BFastDecoder, BFastEncoder, generateKey } from 'bfast-clien
 
 // 1. Transparent fetch decryption
 const data = await bfastFetch('/api/secure-account', {
-    decryptKey: clientKey, // 32-byte Uint8Array
+    decryptKey: clientKey,
 });
 
-// 2. Direct manual encrypt/decrypt
+// 2. Direct manual encrypt/decrypt (for custom transports / WebSockets)
 const key = generateKey();
 const encoder = new BFastEncoder();
 const encrypted = encoder.encode({ balance: 15400.50 }, { key });

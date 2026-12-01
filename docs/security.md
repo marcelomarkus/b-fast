@@ -1,6 +1,6 @@
 # 🔒 Encrypted Wire: Application-Layer End-to-End Encryption (E2EE)
 
-B-FAST introduces native **Encrypted Wire**, bringing authenticated **Application-Layer End-to-End Encryption (E2EE)** to high-speed data transfer between Python, Rust, and TypeScript.
+B-FAST introduces native **Encrypted Wire**, bringing authenticated **Application-Layer End-to-End Encryption (E2EE)** to high-speed data transfer between Python and TypeScript.
 
 ---
 
@@ -19,16 +19,13 @@ B-FAST introduces native **Encrypted Wire**, bringing authenticated **Applicatio
 
 ---
 
-## ⚡ Zero-Regression Fast Path
+## ⚡ Opt-In & Zero-Regression by Design
 
-B-FAST's Encrypted Wire follows strict zero-cost engineering principles:
+Encrypted Wire is **100% opt-in** so standard routes keep maximum raw serialization speed:
 
-* **0.00% Overhead on Standard Payloads**: When no encryption key is supplied (`key=None`), B-FAST executes the standard bare-metal Rust fast-path with zero extra branches or memory overhead.
-* **Compact 32-Byte Wire Overhead**: The encrypted format adds only **32 bytes** to the wire:
-    * `4 bytes`: Magic header (`b"BF"`) + Format byte (`0x82` compressed, `0x81` uncompressed) + Version (`0x00`).
-    * `12 bytes`: Cryptographically secure unique random Nonce.
-    * `16 bytes`: Authenticated integrity Tag appended to the ciphertext.
-* **Instant Anti-Tampering Rejection**: Any packet or frame with even a single bit tampered with is rejected immediately during verification, preventing malicious memory allocation or deserialization attacks.
+* **Zero Impact When Disabled**: When no encryption key is supplied (`key=None`), B-FAST runs its standard unencrypted path with **0.00% overhead**.
+* **Authenticated Anti-Tampering**: Every encrypted payload and streaming frame is cryptographically authenticated. Any modified or corrupted packet is rejected immediately (`AuthenticationError`) before decoding.
+* **Compression Aware**: Works seamlessly with B-FAST's adaptive compression (`compress=True` or `compress=False`).
 
 ---
 
@@ -36,12 +33,12 @@ B-FAST's Encrypted Wire follows strict zero-cost engineering principles:
 
 ### 1. Generating Keys & Basic Encoding
 
-Keys are standard 32-byte (256-bit) cryptographically secure random bytes:
+Use `b_fast.generate_key()` to create a cryptographically secure key, or pass your own key `bytes`:
 
 ```python
 import b_fast
 
-# Generate a 32-byte cryptographically secure key
+# Generate a cryptographically secure key
 key = b_fast.generate_key()
 
 # Sensitive financial payload
@@ -66,30 +63,30 @@ lazy_view = b_fast.decode_lazy(encrypted_bytes, key=key)
 print(lazy_view["balance"])  # 1250000.75
 ```
 
-If a client attempts to decode without the key or with an invalid key:
+If a client attempts to decode without the key, with the wrong key, or with a tampered payload, `b_fast.AuthenticationError` is raised:
 
 ```python
 # Missing key
 b_fast.decode(encrypted_bytes)
-# Raises: b_fast.AuthenticationError: Payload is encrypted. A 32-byte key must be provided.
+# Raises: b_fast.AuthenticationError
 
-# Tampered byte
+# Tampered payload
 tampered = bytearray(encrypted_bytes)
 tampered[-1] ^= 0x01
 b_fast.decode(bytes(tampered), key=key)
-# Raises: b_fast.AuthenticationError: Decryption authentication failed
+# Raises: b_fast.AuthenticationError
 ```
 
 ---
 
 ### 2. FastAPI End-to-End Encryption
 
-Secure HTTP responses directly at the application layer:
+Secure HTTP responses directly at the application layer with `BFastResponse` and `BFastStreamingResponse`:
 
 ```python
 from fastapi import FastAPI
 import b_fast
-from b_fast import BFastResponse
+from b_fast import BFastResponse, BFastStreamingResponse
 
 app = FastAPI()
 
@@ -106,13 +103,17 @@ def get_balance():
         },
         key=CLIENT_SECRET_KEY,
     )
+
+@app.get("/api/ticks/stream")
+def stream_ticks():
+    return BFastStreamingResponse(tick_generator(), key=CLIENT_SECRET_KEY)
 ```
 
 ---
 
 ### 3. Encrypted Streaming & WebSockets
 
-B-FAST supports native streaming frame encryption (`FRAME_ENCRYPTED = 0x03`):
+`BFastStreamEncoder` and `BFastStreamDecoder` support frame-level encryption for continuous streams and WebSockets:
 
 ```python
 from b_fast.streaming import BFastStreamEncoder, BFastStreamDecoder
@@ -132,16 +133,14 @@ for frame in frames:
 
 ## 💻 TypeScript Client Usage
 
-`bfast-client` includes universal Encrypted Wire support:
-* **Node.js**: Hardware-accelerated via `node:crypto`.
-* **Browser & Web Workers**: Pure TypeScript zero-dependency engine using native `BigInt`.
+`bfast-client` supports Encrypted Wire across **Browsers**, **Web Workers**, **Node.js**, **Bun**, and **Deno** with zero external dependencies.
 
-### 1. Transparent Fetch Decryption
+### 1. Transparent Fetch Decryption (`bfastFetch`)
 
 ```typescript
 import { bfastFetch } from 'bfast-client';
 
-const CLIENT_KEY = new Uint8Array([/* 32-byte key */]);
+const CLIENT_KEY = new Uint8Array([/* secret key bytes */]);
 
 // Fetch and automatically decrypt application-layer payload
 const account = await bfastFetch('/api/user/balance', {
@@ -151,12 +150,15 @@ const account = await bfastFetch('/api/user/balance', {
 console.log(account.balance); // 98450.20
 ```
 
-### 2. Manual Decoder & Encoder
+### 2. Manual Low-Level Control (`BFastEncoder` / `BFastDecoder`)
+
+!!! note "When to use manual encoders/decoders"
+    Use `BFastEncoder`, `BFastDecoder`, and `BFastStreamDecoder` directly only when you need low-level control over raw binary buffers (such as custom WebSocket transports, P2P channels, or custom worker pipelines). For HTTP endpoints, prefer `bfastFetch`.
 
 ```typescript
-import { BFastDecoder, BFastEncoder, generateKey } from 'bfast-client';
+import { BFastDecoder, BFastEncoder, BFastStreamDecoder, generateKey } from 'bfast-client';
 
-// Generate 32-byte key
+// Generate secret key
 const key = generateKey();
 
 // Encode and encrypt
@@ -167,16 +169,9 @@ const encryptedBytes = encoder.encode({ secret: "classified" }, { key });
 const decoder = new BFastDecoder();
 const result = decoder.decode(encryptedBytes, { key });
 console.log(result.secret); // "classified"
-```
 
-### 3. Encrypted Streaming Decryption
-
-```typescript
-import { BFastStreamDecoder } from 'bfast-client';
-
-const streamDecoder = new BFastStreamDecoder({ key: CLIENT_KEY });
-
-// Feed incoming WebSocket or SSE chunks
+// Encrypted streaming decoder (WebSockets / SSE)
+const streamDecoder = new BFastStreamDecoder({ key });
 function onWebSocketChunk(chunk: Uint8Array) {
     const frames = streamDecoder.feed(chunk);
     for (const frame of frames) {
@@ -184,16 +179,3 @@ function onWebSocketChunk(chunk: Uint8Array) {
     }
 }
 ```
-
----
-
-## 📊 Wire Overhead & Benchmark
-
-Benchmark encrypting and decrypting **50,000 financial records** (~1 MB uncompressed):
-
-| Operation | Standard B-FAST | Encrypted Wire (E2EE) | Delta Overhead |
-|:---|:---:|:---:|:---:|
-| **Encode Throughput** | ~2,520,000 rec/s | ~2,810,000 rec/s | < 1 ms |
-| **Decode Throughput** | ~697,000 rec/s | ~580,000 rec/s | ~14 ms |
-| **Payload Size Overhead** | 0.98 MB | 0.98 MB | **+32 Bytes** |
-| **Tamper Protection** | Format check | **Cryptographic MAC** | **Instant Bit-Level Rejection** |

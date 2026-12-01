@@ -34,7 +34,7 @@ O B-FAST é um protocolo de serialização binária de ultra-alta performance de
 | **Depuração no Navegador** | ✅ Texto legível nativo | ❌ Binário ilegível no DevTools | **⚡ Extensão [B-FAST Inspector](https://chromewebstore.google.com/detail/b-fast-inspector/nbjopcagmflkmgfppkeijcpbkobkgehp)** |
 | **Throughput de Streaming** | ~22.000 frames/s | Moderado | **🚀 > 3.100.000 frames/s** |
 | **Dados Científicos & NumPy** | Serialização lenta de listas | Bytes manuais opacos | **⚡ Velocidade Nativa de Arrays (14-96x)** |
-| **Criptografia Ponta a Ponta (E2EE)** | ❌ Nenhuma (Apenas Transporte) | ❌ Manual | **🔒 AEAD Nativo (32B Overhead)** |
+| **Criptografia Ponta a Ponta (E2EE)** | ❌ Nenhuma (Apenas Transporte) | ❌ Manual | **🔒 E2EE Nativo (Encrypted Wire)** |
 
 ## 🚀 Funcionalidades & Arquitetura
 
